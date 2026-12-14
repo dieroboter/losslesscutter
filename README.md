@@ -106,9 +106,11 @@ python -m losslesscutter
 PyAV is pinned to 16.0.1 on purpose: newer PyAV versions changed APIs the
 cutting engine relies on.
 
-Tests: install ffmpeg and put it on the PATH, generate the test media with
-`tools\make_test_media.sh` (a shell script; run it in Git Bash or WSL),
-then, with the venv active, run the suites in `tests\`:
+Tests: with the venv active, generate the test media once with
+`python tools\make_test_media.py` (the fixtures are binary, so they are
+not kept in git), and put ffmpeg on the PATH for the suites that build
+their own fixtures with it. Then run the suites in `tests\` one file at
+a time (they are standalone scripts, not unittest):
 `test_engine_integration.py` (7-codec battery) and `test_gui_smoke.py`
 (offscreen GUI end-to-end) are the core ones; the rest are focused
 regression tests.

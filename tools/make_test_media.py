@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Generate the synthetic test media used by tests/ into test-media/.
 
-Cross-platform counterpart of make_test_media.sh: uses PyAV (already a
-project dependency) instead of a system ffmpeg, so it runs anywhere the
-app runs. Every file is 320x240 with a moving pattern and a 440 Hz sine
-audio track, 6 seconds. The fixtures are binary, so they are not kept in
-git; run this once after cloning:
+Uses PyAV (already a project dependency) instead of a system ffmpeg,
+so it runs anywhere the app runs. Every file is 320x240 with a moving
+pattern and a 440 Hz sine audio track, 6 seconds. The fixtures are
+binary, so they are not kept in git; run this once after cloning:
 
     python tools/make_test_media.py
 """
