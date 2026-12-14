@@ -7,14 +7,16 @@ plain frame, the interlaced field view and the 2x picture.
 Run: .venv/bin/python tests/test_preview_aspect.py
 """
 import os
-import shutil
-import subprocess
 import sys
+from fractions import Fraction
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _mpeg2_fixtures import write_mpeg2  # noqa: E402
 
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 
@@ -28,18 +30,10 @@ ANA_INT = OUT / "aspect_ana_int.mpg"
 
 def build_fixtures() -> None:
     OUT.mkdir(exist_ok=True)
-    subprocess.run(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-         "-f", "lavfi", "-i", "testsrc2=size=720x576:rate=25:duration=2",
-         "-c:v", "mpeg2video", "-q:v", "2", "-aspect", "16:9",
-         "-f", "vob", str(ANA_PROG)], check=True)
-    subprocess.run(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-         "-f", "lavfi", "-i", "testsrc2=size=720x576:rate=50:duration=2",
-         "-vf", "tinterlace=interleave_top",
-         "-c:v", "mpeg2video", "-q:v", "2", "-flags", "+ildct+ilme",
-         "-top", "1", "-aspect", "16:9", "-f", "vob", str(ANA_INT)],
-        check=True)
+    write_mpeg2(ANA_PROG, seconds=2, interlaced=False,
+                sar=Fraction(64, 45))
+    write_mpeg2(ANA_INT, seconds=2, interlaced=True, top_first=True,
+                sar=Fraction(64, 45))
 
 
 def check(path, label, frames):
@@ -59,9 +53,6 @@ def check(path, label, frames):
 
 
 def main() -> None:
-    if shutil.which("ffmpeg") is None:
-        print("SKIP: ffmpeg not on PATH")
-        return
     build_fixtures()
     QGuiApplication([])
     check(ANA_PROG, "anamorphic progressive",

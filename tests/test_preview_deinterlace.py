@@ -11,13 +11,13 @@ field view).
 Run: .venv/bin/python tests/test_preview_deinterlace.py
 """
 import os
-import subprocess
 import sys
 import time
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import numpy as np
 import av
@@ -26,6 +26,7 @@ from PySide6.QtWidgets import QApplication
 from smartcut.media_container import MediaContainer
 from losslesscutter.player import PreviewPlayer
 from losslesscutter.main_window import MainWindow
+from _mpeg2_fixtures import write_mpeg2
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "test-out"
@@ -36,15 +37,8 @@ PROG = ROOT / "test-media" / "h264.mp4"
 
 def build_fixtures():
     OUT.mkdir(exist_ok=True)
-    for path, mode, top in ((TFF, "interleave_top", "1"),
-                            (BFF, "interleave_bottom", "0")):
-        subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-             "-f", "lavfi", "-i", "testsrc2=size=720x576:rate=50:duration=3",
-             "-vf", f"tinterlace={mode}",
-             "-c:v", "mpeg2video", "-q:v", "2", "-flags", "+ildct+ilme",
-             "-top", top, "-f", "vob", str(path)],
-            check=True)
+    write_mpeg2(TFF, seconds=3, interlaced=True, top_first=True)
+    write_mpeg2(BFF, seconds=3, interlaced=True, top_first=False)
 
 
 def reference_frame(path, index):
