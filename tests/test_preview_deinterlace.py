@@ -196,7 +196,7 @@ def main():
     while time.monotonic() < deadline:
         app.processEvents()
         if win._load_thread is None and win.info is not None \
-                and win.info.path == path:
+                and Path(win.info.path) == Path(path):
             break
         time.sleep(0.01)
     else:
@@ -269,9 +269,9 @@ def main():
     while time.monotonic() < deadline:
         app.processEvents()
         if win._load_thread is None and win.info is not None \
-                and win.info.path == prog_path:
+                and Path(win.info.path) == Path(prog_path):
             break
-    assert win.info is not None and win.info.path == prog_path
+    assert win.info is not None and Path(win.info.path) == Path(prog_path)
     assert "Frame 0 / 143" in win.time_label.text(), win.time_label.text()
     win.goto_edit.setText("30")
     win._on_goto()

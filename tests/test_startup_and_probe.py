@@ -281,7 +281,7 @@ def test_load_export_exclusion(mkv: Path) -> None:
         if win._load_thread is None and win.info is not None:
             break
         time.sleep(0.005)
-    assert win.info is not None and win.info.path == str(mkv)
+    assert win.info is not None and Path(win.info.path) == mkv
 
     # Pretend an export is running: loading another file is refused and
     # the current file stays put.
@@ -289,7 +289,7 @@ def test_load_export_exclusion(mkv: Path) -> None:
     win.load_file(str(ROOT / "test-media" / "h264.mp4"))
     assert "export" in win.status_label.text().lower(), \
         win.status_label.text()
-    assert win.info.path == str(mkv)
+    assert Path(win.info.path) == mkv
     win._thread = None
 
     # Pretend a load is running: starting an export is refused.

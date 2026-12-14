@@ -70,7 +70,7 @@ def wait_loaded(app, win, path):
     while time.monotonic() < deadline:
         app.processEvents()
         if win._load_thread is None and win.info is not None \
-                and win.info.path == str(path):
+                and Path(win.info.path) == Path(path):
             return
         time.sleep(0.005)
     raise AssertionError(f"timed out loading {path}")
@@ -92,14 +92,14 @@ def main() -> None:
         win.load_file(str(B))
         app.processEvents()
         assert len(QMessageBoxStub.calls) == 1, QMessageBoxStub.calls
-        assert win.info.path == str(A), win.info.path
+        assert Path(win.info.path) == A, win.info.path
         assert win._load_thread is None
 
         # Yes to the popup: the new file loads.
         QMessageBoxStub.answer = QMessageBox.StandardButton.Yes
         win.load_file(str(B))
         wait_loaded(app, win, B)
-        assert win.info.path == str(B)
+        assert Path(win.info.path) == B
 
         # Finishing an export clears the export state...
         win._thread = QThread()
@@ -120,7 +120,7 @@ def main() -> None:
         assert QMessageBoxStub.calls == [], QMessageBoxStub.calls
         assert "export" in win.status_label.text().lower(), \
             win.status_label.text()
-        assert win.info.path == str(B)
+        assert Path(win.info.path) == B
         win._thread = None
 
         win.close()

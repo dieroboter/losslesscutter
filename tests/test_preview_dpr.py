@@ -41,7 +41,7 @@ def wait_loaded(app, win, path):
     while time.monotonic() < deadline:
         app.processEvents()
         if win._load_thread is None and win.info is not None \
-                and win.info.path == path:
+                and Path(win.info.path) == Path(path):
             return
         time.sleep(0.01)
     raise AssertionError("file did not finish loading")

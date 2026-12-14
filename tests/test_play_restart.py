@@ -34,7 +34,7 @@ def wait_loaded(app, win, path):
     while time.monotonic() < deadline:
         app.processEvents()
         if win._load_thread is None and win.info is not None \
-                and win.info.path == str(path):
+                and Path(win.info.path) == Path(path):
             return
         time.sleep(0.005)
     raise AssertionError(f"timed out loading {path}")

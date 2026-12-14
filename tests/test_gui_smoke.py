@@ -50,7 +50,7 @@ def wait_loaded(app, win, path):
     while _time.monotonic() < deadline:
         app.processEvents()
         if win._load_thread is None and win.info is not None \
-                and win.info.path == str(path):
+                and Path(win.info.path) == Path(path):
             return
         _time.sleep(0.005)
     raise AssertionError(f"timed out loading {path}")
@@ -270,7 +270,7 @@ def main():
     finally:
         _mw.QMessageBox = _real_box
     assert asked, "dropping a second file did not ask for confirmation"
-    assert win.info is not None and win.info.path == str(other), \
+    assert win.info is not None and Path(win.info.path) == other, \
         f"drop did not load {other}: {win.info and win.info.path}"
     assert win.cut_label.text() == "", "cut label not reset after drop"
     print("drag & drop load OK:", win.info.path)
