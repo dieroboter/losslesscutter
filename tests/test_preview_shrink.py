@@ -44,6 +44,10 @@ def settle(app, win):
 
 
 def wait_loaded(app, win, path):
+    if not Path(path).exists():
+        raise AssertionError(
+            f"missing test fixture {path} - "
+            "run: python tools/make_test_media.py")
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         app.processEvents()

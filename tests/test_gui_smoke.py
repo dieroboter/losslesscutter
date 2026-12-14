@@ -42,6 +42,10 @@ def count_frames(path):
 def wait_loaded(app, win, path):
     """Pump the event loop until the background load of `path` lands."""
     import time as _time
+    if not Path(path).exists():
+        raise AssertionError(
+            f"missing test fixture {path} - "
+            "run: python tools/make_test_media.py")
     deadline = _time.monotonic() + 60
     while _time.monotonic() < deadline:
         app.processEvents()
