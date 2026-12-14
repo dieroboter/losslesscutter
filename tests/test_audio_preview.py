@@ -12,6 +12,7 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import wave
 from pathlib import Path
@@ -23,8 +24,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from losslesscutter.audio_player import PcmDecoder, QT_AUDIO_AVAILABLE
 
-TMP = Path("/tmp/lc-audio-test")
-TMP.mkdir(exist_ok=True)
+TMP = Path(tempfile.gettempdir()) / "lc-audio-test"
+TMP.mkdir(parents=True, exist_ok=True)
 SRC_RATE = 22050
 OUT_RATE = 48000
 

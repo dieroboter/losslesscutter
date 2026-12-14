@@ -13,6 +13,7 @@
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -20,8 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 ROOT = Path(__file__).resolve().parent.parent
-TMP = Path("/tmp/lc-startup-test")
-TMP.mkdir(exist_ok=True)
+TMP = Path(tempfile.gettempdir()) / "lc-startup-test"
+TMP.mkdir(parents=True, exist_ok=True)
 
 
 def test_lazy_imports() -> None:
