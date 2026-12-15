@@ -520,8 +520,12 @@ class MainWindow(QMainWindow):
             f"{info.codec}  {info.width}x{info.height}  {float(info.fps):.3f} fps  "
             f"{info.frame_count} frames  {format_timecode(info.duration)}"
         )
+        # Block signals: setValue(0) would fire show_frame(0)
+        # here, then the clear + show_frame(0) below repeats it.
+        self.slider.blockSignals(True)
         self.slider.setRange(0, max(0, info.frame_count - 1))
         self.slider.setValue(0)
+        self.slider.blockSignals(False)
         stem, ext = os.path.splitext(path)
         self.out_edit.setText(stem + "_cut" + ext)
         self._update_marks_label()

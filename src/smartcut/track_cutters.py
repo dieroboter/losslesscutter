@@ -12,6 +12,17 @@ from smartcut.misc_data import CutSegment
 from smartcut.video_cutter import copy_packet
 
 
+
+def _clamp_step(out_stream, in_tb) -> int:
+    """Minimum monotonicity step in input ticks that still
+    advances one tick after mux() rescales to the output
+    stream's (possibly coarsened) time base."""
+    out_tb = getattr(out_stream, "time_base", None)
+    if out_tb is not None and in_tb:
+        ratio = out_tb / in_tb
+        return max(1, -(-ratio.numerator // ratio.denominator))
+    return 1
+
 def create_audio_output_stream(
     media_container: MediaContainer,
     output_av_container: OutputContainer,
@@ -72,6 +83,7 @@ class PassthruAudioCutter:
         end_pts = round(cut_segment.end_time / in_tb)
         end = np.searchsorted(self.track.frame_times_pts, end_pts)
         in_packets = self.track.packets[start : end]
+        step = _clamp_step(self.out_stream, in_tb)
         packets = []
         for p in in_packets:
             if p.dts is None or p.pts is None:
@@ -83,10 +95,10 @@ class PassthruAudioCutter:
             packet.dts = round(p.dts + (self.segment_start_in_output - cut_segment.start_time) / in_tb)
             if packet.pts <= self.prev_pts:
                 print("Correcting for too low pts in audio passthru")
-                packet.pts = self.prev_pts + 1
+                packet.pts = self.prev_pts + step
             if packet.dts <= self.prev_dts:
                 print("Correcting for too low dts in audio passthru")
-                packet.dts = self.prev_dts + 1
+                packet.dts = self.prev_dts + step
             if packet.pts < packet.dts:
                 # Independent upward clamps can leave DTS > PTS, which
                 # strict muxers reject.
@@ -163,13 +175,14 @@ class SubtitleCutter:
             else:
                 break
 
+        step = _clamp_step(self.out_stream, in_tb)
         for packet in out_packets:
             packet.stream = self.out_stream
             packet.pts = round(packet.pts - segment_start_pts + self.segment_start_in_output / in_tb)
 
             if packet.pts < self.prev_pts:
                 print("Correcting for too low pts in subtitle passthru. This should not happen.")
-                packet.pts = self.prev_pts + 1
+                packet.pts = self.prev_pts + step
             packet.dts = packet.pts
             self.prev_pts = packet.pts
             self.prev_dts = packet.dts

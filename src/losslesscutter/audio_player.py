@@ -49,7 +49,8 @@ class PcmDecoder:
                  channels: int = OUT_CHANNELS) -> None:
         self._container = av.open(path)
         stream = next(
-            (s for s in self._container.streams if s.type == "audio"), None)
+            (s for s in self._container.streams
+             if s.type == "audio" and s.time_base is not None), None)
         if stream is None:
             self._container.close()
             raise ValueError("No audio stream in this file.")

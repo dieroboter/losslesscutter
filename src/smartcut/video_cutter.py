@@ -17,7 +17,10 @@ from av.video.frame import PictureType, VideoFrame
 from smartcut.media_container import MediaContainer
 from smartcut.media_utils import VideoExportMode, VideoExportQuality, get_crf_for_quality
 from smartcut.misc_data import CutSegment
-from smartcut.nal_tools import get_h265_nal_unit_type, is_leading_picture_nal_type
+from smartcut.nal_tools import (
+    get_h265_nal_unit_type, is_leading_picture_nal_type,
+    is_rasl_nal_type,
+)
 
 
 @dataclass
@@ -274,15 +277,25 @@ def _h264_extradata_param_sets(data: bytes | None) -> tuple[list[bytes], list[by
             num_sps = data[pos] & 0x1F
             pos += 1
             for _ in range(num_sps):
+                if pos + 2 > len(data):
+                    return [], []
                 n = int.from_bytes(data[pos:pos + 2], "big")
                 pos += 2
+                if pos + n > len(data):
+                    return [], []
                 sps.append(data[pos:pos + n])
                 pos += n
+            if pos >= len(data):
+                return [], []
             num_pps = data[pos]
             pos += 1
             for _ in range(num_pps):
+                if pos + 2 > len(data):
+                    return [], []
                 n = int.from_bytes(data[pos:pos + 2], "big")
                 pos += 2
+                if pos + n > len(data):
+                    return [], []
                 pps.append(data[pos:pos + n])
                 pos += n
             return sps, pps
@@ -590,6 +603,22 @@ class VideoCutter:
                 if profile not in ('baseline', 'main', 'high',
                                    'high10', 'high422', 'high444'):
                     profile = None
+            elif self.codec_name == 'hevc':
+                if profile not in ('main', 'main10', 'main444-8',
+                                   'main444-10', 'main422-10',
+                                   'mainintra', 'main10intra'):
+                    profile = None
+            elif self.codec_name == 'mpeg2video':
+                # "High 1440" normalizes to 'high1440', which the
+                # encoder rejects at avcodec_open2.
+                if profile not in ('422', 'high', 'ss', 'snr',
+                                   'spatial', 'main', 'simple'):
+                    profile = None
+            elif self.codec_name == 'mpeg4':
+                # Decoder strings ("Main Profile", "Advanced
+                # Simple Profile") never match encoder AVOption
+                # names; let the encoder infer the profile.
+                profile = None
 
         source_matched = self.video_settings.quality == VideoExportQuality.SOURCE_MATCHED
 
@@ -1063,6 +1092,17 @@ class VideoCutter:
                 pkt_time = packet.pts * self.in_time_base
                 if pkt_time < s.start_time or pkt_time >= s.end_time:
                     continue
+            # GOP 0 of a CRA stream: RASL leading pictures were
+            # dropped from the frame grid as head orphans (their
+            # references are not in the file), but interleaved
+            # RASL packets pass the pts filter above. Never copy
+            # them out.
+            if (s.gop_index == 0 and self.codec_name == 'hevc'
+                    and self.media_container.gop_has_rasl
+                    and self.media_container.gop_has_rasl[0]
+                    and is_rasl_nal_type(
+                        get_h265_nal_unit_type(bytes(packet)))):
+                continue
             # Exact Fraction math, rounded once into the output
             # time base (same as recode_segment): truncating the
             # segment start to whole input ticks first drifted
