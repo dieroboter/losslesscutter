@@ -136,7 +136,7 @@ The cutting engine in `src/smartcut/` is a fork of
 (MIT, see `src/smartcut/LICENSE.txt`), with fixes for audio passthrough,
 open-GOP trailing B-frames, zero-duration final packets, lossless
 encoder settings, files that begin mid-GOP, open-GOP boundary cuts, and
-interlaced MPEG-2/MPEG-4 re-encodes.
+interlaced MPEG-2/MPEG-4/H.264 re-encodes.
 
 LosslessCutter itself is MIT licensed (see `LICENSE`).
 
