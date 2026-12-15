@@ -113,6 +113,8 @@ class MediaContainer:
                 streams = [*av_container.streams.audio]
             else:
                 self.video_stream = av_container.streams.video[0]
+                if self.video_stream.time_base is None:
+                    raise ValueError("Video stream has no time_base.")
                 self.video_stream.thread_type = "FRAME"
                 streams = [self.video_stream, *av_container.streams.audio]
 
@@ -134,9 +136,12 @@ class MediaContainer:
 
             self.subtitle_tracks = []
             stream_index_to_subtitle_track = {}
-            for i, s in enumerate(av_container.streams.subtitles):
+            for s in av_container.streams.subtitles:
+                if s.time_base is None:
+                    continue  # SubtitleCutter divides by time_base
                 streams.append(s)
-                stream_index_to_subtitle_track[s.index] = i
+                stream_index_to_subtitle_track[s.index] = \
+                    len(self.subtitle_tracks)
                 self.subtitle_tracks.append([])
 
             first_keyframe = True  # Always allow the first keyframe regardless of NAL type

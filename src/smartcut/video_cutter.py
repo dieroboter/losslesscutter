@@ -541,6 +541,7 @@ class VideoCutter:
         self.is_first_remuxed_segment = True
         # Track decoder continuity between GOPs: last GOP end DTS consumed
         self._last_fetch_end_dts: int | None = None
+        self._fetch_last_yielded_dts: int | None = None
         # End DTS of the GOP most recently demuxed in full into
         # frame_buffer (decoder flushed). A second segment in that
         # same GOP must drain the buffer, not re-demux: re-decoding
@@ -852,7 +853,12 @@ class VideoCutter:
 
         enc_codec.width = muxing_codec.width
         enc_codec.height = muxing_codec.height
-        pix_fmt = _DEPRECATED_YUVJ.get(muxing_codec.pix_fmt, muxing_codec.pix_fmt)
+        # pix_fmt can be None when the demuxer did not populate it
+        # from the stream header; assigning None raises TypeError.
+        # Fall back to yuv420p; _scale_frame_if_needed converts
+        # decoded frames to the encoder format.
+        raw_pix_fmt = muxing_codec.pix_fmt or 'yuv420p'
+        pix_fmt = _DEPRECATED_YUVJ.get(raw_pix_fmt, raw_pix_fmt)
         enc_codec.pix_fmt = pix_fmt
         # Color metadata follows the source, so recoded segments
         # signal the same range/primaries/transfer/matrix as the
@@ -1269,6 +1275,10 @@ class VideoCutter:
         return True
 
     def fetch_packet(self, target_dts: int, end_dts: int) -> Generator[Packet, None, None]:
+        # Reset per call: a zero-yield call must not inherit the
+        # previous call's last DTS (fetch_frame's drained check
+        # would misclassify the GOP).
+        self._fetch_last_yielded_dts = None
         yielded = False
         seeks = 0
         # First, check if we have a saved packet from previous call

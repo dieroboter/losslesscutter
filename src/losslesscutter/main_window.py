@@ -843,7 +843,11 @@ class MainWindow(QMainWindow):
             return False
         finally:
             QApplication.restoreOverrideCursor()
-            self.status_label.setText(prev_status)
+            # processEvents above can dispatch queued worker
+            # signals that set a newer status; only restore ours
+            # if it is still showing.
+            if self.status_label.text() == "Loading audio playback...":
+                self.status_label.setText(prev_status)
         if not QT_AUDIO_AVAILABLE:
             self._audio_setup_failed = True
             return False
@@ -1028,6 +1032,7 @@ class MainWindow(QMainWindow):
         # Queued worker signals (cancelled export/load) must not
         # raise modal dialogs on the closing window.
         self._closing = True
+        self._clear_wait_cursor()
         self._stop_play()
         # A QThread destroyed while still running can abort the process,
         # so background work is cancelled and waited out before the

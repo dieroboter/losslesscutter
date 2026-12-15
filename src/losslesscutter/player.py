@@ -81,6 +81,13 @@ class PreviewPlayer:
         self._cache_index = -1
         self._decoder = None
         self._reset_display_state()
+        # Resolve interlacing now, scanning past undecodable head
+        # frames: numbering/marks scale by it, and leaving it
+        # unknown until a decodable frame is shown displayed the
+        # progressive total meanwhile.
+        for i in range(min(30, self.frame_count)):
+            if self._fetch_frame(i) is not None:
+                break
 
     def _reset_display_state(self) -> None:
         self._sar = None
