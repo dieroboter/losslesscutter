@@ -112,8 +112,9 @@ class MainWindow(QMainWindow):
         self._play_base_media = 0.0
 
         self._build_ui()
-        self.goto_edit.installEventFilter(self)
-        self.out_edit.installEventFilter(self)
+        # Application-level filter only: it receives events for
+        # every widget, so widget-level installs would run
+        # eventFilter twice per event.
         app = QApplication.instance()
         if app is not None:
             app.installEventFilter(self)
@@ -165,7 +166,6 @@ class MainWindow(QMainWindow):
         # cut-plan line), the preview shrinks without the window
         # resizing; the event filter rescales the picture to match
         # (see _fit_preview_pixmap).
-        self.preview.installEventFilter(self)
         root.addWidget(self.preview, 1)
 
         # Everything under the preview lives on an opaque panel.

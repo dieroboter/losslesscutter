@@ -560,9 +560,13 @@ class VideoCutter:
             profile = None
         if self.codec_name == 'vp9':
             if profile is not None:
-                profile = profile[-1:]
-                if int(profile) > 1:
-                    raise ValueError("VP9 Profile 2 and Profile 3 are not supported by the encoder. Please select cutting on keyframes mode.")
+                tail = profile[-1:]
+                if tail.isascii() and tail.isdigit():
+                    profile = tail
+                    if int(profile) > 1:
+                        raise ValueError("VP9 Profile 2 and Profile 3 are not supported by the encoder. Please select cutting on keyframes mode.")
+                else:
+                    profile = None  # unrecognized profile string
         elif profile is not None:
             if 'Baseline' in profile:
                 profile = 'baseline'

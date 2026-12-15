@@ -128,8 +128,7 @@ def check_subtitle_cutter():
     packets = [sub_packet(None), sub_packet(500), sub_packet(1500)]
     mc = SimpleNamespace(
         subtitle_tracks=[packets],
-        av_container=SimpleNamespace(streams=SimpleNamespace(
-            subtitles=[SimpleNamespace(time_base=Fraction(1, 1000))])))
+        subtitle_streams=[SimpleNamespace(time_base=Fraction(1, 1000))])
     out_container = av.open(str(TMP / "sub-stub.mkv"), "w")
     out_stream = out_container.add_stream("srt")
     cutter = SubtitleCutter(mc, out_stream=out_stream, track_index=0)

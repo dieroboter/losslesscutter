@@ -143,6 +143,10 @@ def output_container_error(mc: MediaContainer, out_path: str) -> str | None:
             # triggering the save-as-.mkv warning.
             for i in range(len(mc.subtitle_tracks)):
                 create_subtitle_output_stream(mc, out, i)
+            # Exercise header validation too: several muxers defer
+            # codec-tag/extradata checks to avformat_write_header,
+            # which stream creation alone never reaches.
+            out.start_encoding()
         return None
     except Exception as exc:
         return str(exc)

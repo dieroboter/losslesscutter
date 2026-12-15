@@ -107,7 +107,7 @@ class PcmDecoder:
         tb = stream.time_base
         target_abs = start_time + self.start_offset
         self._container.seek(
-            int(target_abs / float(tb)), stream=stream,
+            max(0, int(target_abs / float(tb))), stream=stream,
             backward=True, any_frame=False)
         # The seek invalidates anything the resampler had buffered.
         self._resampler = self._new_resampler()

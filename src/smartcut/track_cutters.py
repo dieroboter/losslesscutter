@@ -113,7 +113,7 @@ def create_subtitle_output_stream(
 
     Separated from SubtitleCutter to allow reuse in joining operations.
     """
-    in_stream = media_container.av_container.streams.subtitles[track_index]
+    in_stream = media_container.subtitle_streams[track_index]
     out_stream = output_av_container.add_stream_from_template(in_stream)
     out_stream.metadata.update(in_stream.metadata)
     out_stream.disposition = cast(Disposition, in_stream.disposition.value)
@@ -131,7 +131,7 @@ class SubtitleCutter:
     ) -> None:
         self.track_i = track_index
         self.packets = media_container.subtitle_tracks[track_index]
-        self.in_stream = media_container.av_container.streams.subtitles[track_index]
+        self.in_stream = media_container.subtitle_streams[track_index]
         self.out_stream = out_stream
 
         # Output position state - can be set for joining multiple files

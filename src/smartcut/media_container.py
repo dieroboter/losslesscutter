@@ -135,6 +135,10 @@ class MediaContainer:
                 stream_index_to_audio_track[audio_stream.index] = track
 
             self.subtitle_tracks = []
+            # Filtered stream objects, parallel to subtitle_tracks:
+            # indexing av_container.streams.subtitles by track
+            # index breaks when a time_base-less stream was skipped.
+            self.subtitle_streams = []
             stream_index_to_subtitle_track = {}
             for s in av_container.streams.subtitles:
                 if s.time_base is None:
@@ -143,6 +147,7 @@ class MediaContainer:
                 stream_index_to_subtitle_track[s.index] = \
                     len(self.subtitle_tracks)
                 self.subtitle_tracks.append([])
+                self.subtitle_streams.append(s)
 
             first_keyframe = True  # Always allow the first keyframe regardless of NAL type
 
