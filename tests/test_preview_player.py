@@ -48,7 +48,7 @@ from losslesscutter.player import PreviewPlayer
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "test-out"
 OUT.mkdir(exist_ok=True)
-FIXTURE = OUT / "preview_cra.fixture.mp4"
+FIXTURE = OUT / "preview_cra.fixture.ts"
 
 
 def build_cra_fixture() -> None:

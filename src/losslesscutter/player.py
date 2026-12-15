@@ -17,6 +17,32 @@ from PySide6.QtGui import QImage
 from smartcut.media_container import MediaContainer
 
 
+def _tff_from_packet(data: bytes) -> bool | None:
+    """top_field_first from an MPEG-2 packet's picture coding
+    extension, or None when the packet carries none.
+
+    Every extension start code after the picture header is checked:
+    the coding extension (ID 8) normally comes first, but a stream
+    that puts another extension (quant matrix, copyright, picture
+    display) ahead of it must not end the search."""
+    pic = data.find(b"\x00\x00\x01\x00")
+    if pic < 0:
+        return None
+    pos = pic
+    while True:
+        ext = data.find(b"\x00\x00\x01\xb5", pos)
+        if ext < 0 or ext + 9 > len(data):
+            return None
+        # Extension ID in the high nibble: 8 = picture coding.
+        if data[ext + 4] >> 4 == 8:
+            # After the 4-bit ID: f_code 4x4 bits, intra_dc
+            # precision 2, picture structure 2, then the bit.
+            bits = int.from_bytes(data[ext + 4:ext + 9], "big")
+            rest = bits & ((1 << 36) - 1)  # drop the ID nibble
+            return bool((rest >> (36 - 4 * 4 - 2 - 2 - 1)) & 1)
+        pos = ext + 4
+
+
 class PreviewPlayer:
     def __init__(self) -> None:
         self._container = None
@@ -297,21 +323,9 @@ class PreviewPlayer:
             for count, packet in enumerate(c.demux(vs)):
                 if count > 50:
                     break
-                data = bytes(packet)
-                pic = data.find(b"\x00\x00\x01\x00")
-                if pic < 0:
-                    continue
-                ext = data.find(b"\x00\x00\x01\xb5", pic)
-                if ext < 0 or ext + 9 > len(data):
-                    continue
-                # Extension ID in the high nibble: 8 = picture coding.
-                if data[ext + 4] >> 4 != 8:
-                    continue
-                # After the 4-bit ID: f_code 4x4 bits, intra_dc
-                # precision 2, picture structure 2, then the bit.
-                bits = int.from_bytes(data[ext + 4:ext + 9], "big")
-                rest = bits & ((1 << 36) - 1)  # drop the ID nibble
-                return bool((rest >> (36 - 4 * 4 - 2 - 2 - 1)) & 1)
+                tff = _tff_from_packet(bytes(packet))
+                if tff is not None:
+                    return tff
         return None
 
     def get_frame_display(self, index: int) -> QImage | None:

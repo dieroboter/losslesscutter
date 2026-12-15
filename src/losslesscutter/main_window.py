@@ -8,13 +8,17 @@ export fails with an explanation instead of re-encoding the whole file.
 """
 from __future__ import annotations
 
+import html
 import os
+import threading
 import time
 from bisect import bisect_left, bisect_right
 from datetime import date
 from fractions import Fraction
 
-from PySide6.QtCore import QEvent, QSettings, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import (
+    QEvent, QEventLoop, QSettings, QSize, Qt, QThread, QTimer, Signal,
+)
 from PySide6.QtGui import QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
@@ -77,7 +81,10 @@ class MainWindow(QMainWindow):
         self._display_key = None   # (frame, field) last shown in playback
         self._thread: QThread | None = None
         self._worker: ExportWorker | None = None
-        self._update_thread: QThread | None = None
+        # Selections/mode as they were when the running export
+        # started, so the done text describes what was exported even
+        # if the selections are edited while it runs.
+        self._export_snapshot: tuple[list[tuple[int, int]], str] | None = None
         self._update_checker: UpdateChecker | None = None
         self._frame_times: list[float] = []
         self._audio_mode = False   # current playback is audio-clocked
@@ -610,8 +617,11 @@ class MainWindow(QMainWindow):
             return
         target = None
         s = self.goto_edit.text().strip()
-        if (self.player.is_interlaced and s.lstrip("+-").isdigit()
-                and int(s) >= 0):
+        # One optional sign, then digits. lstrip("+-") accepted
+        # "--5", which then crashed int(s) unhandled.
+        bare_number = s.isdigit() or (
+            len(s) > 1 and s[0] in "+-" and s[1:].isdigit())
+        if self.player.is_interlaced and bare_number and int(s) >= 0:
             # On an interlaced file a bare number is a picture
             # (field) number, matching players that deinterlace,
             # e.g. MPC-HC: picture 1000 of a 25i file is its frame
@@ -682,7 +692,7 @@ class MainWindow(QMainWindow):
         once a day. Called by the app entry point, not the constructor,
         so tests that build the window directly never trigger a network
         call. The module import is deferred like the engine's."""
-        if self._update_thread is not None:
+        if self._update_checker is not None:
             return
         from .update_check import (
             UpdateChecker, already_checked_today, mark_checked_today,
@@ -692,13 +702,17 @@ class MainWindow(QMainWindow):
         if already_checked_today(settings, today):
             return
         mark_checked_today(settings, today)
-        self._update_checker = UpdateChecker()
-        self._update_thread = QThread(self)
-        self._update_checker.moveToThread(self._update_thread)
-        self._update_thread.started.connect(self._update_checker.run)
-        self._update_checker.finished.connect(self._on_update_checked)
-        self._update_checker.finished.connect(self._update_thread.quit)
-        self._update_thread.start()
+        checker = UpdateChecker()
+        self._update_checker = checker
+        checker.finished.connect(self._on_update_checked)
+        # Daemon thread, not a QThread child: the fetch blocks up to
+        # its 5 s timeout, and a QThread destroyed while still
+        # running aborts the process - closing the app right after
+        # launch on a slow connection hit exactly that. A daemon
+        # thread is simply abandoned at exit; the finished signal
+        # still delivers to this window on the GUI thread, and Qt
+        # drops the connection if the window is already gone.
+        threading.Thread(target=checker.run, daemon=True).start()
 
     def _on_update_checked(self, result) -> None:
         if not result:
@@ -707,7 +721,9 @@ class MainWindow(QMainWindow):
         version, url = result
         if is_newer(version, __version__):
             self.update_label.setText(
-                f'<a href="{url}">Update available: LosslessCutter {version}</a>')
+                f'<a href="{html.escape(url, quote=True)}">'
+                f'Update available: LosslessCutter '
+                f'{html.escape(version)}</a>')
 
     def step_frames(self, delta: int) -> None:
         self._stop_play()
@@ -738,7 +754,12 @@ class MainWindow(QMainWindow):
         # previous status is restored when the import finishes.
         prev_status = self.status_label.text()
         self.status_label.setText("Loading audio playback...")
-        QApplication.processEvents()
+        # Paint the message without dispatching input: a second
+        # Space/Play press landing here re-entered toggle_play,
+        # flipped _playing off, and the outer call then started
+        # audio anyway with the UI showing stopped.
+        QApplication.processEvents(
+            QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             from .audio_player import QT_AUDIO_AVAILABLE, AudioPlayer
@@ -1013,6 +1034,11 @@ class MainWindow(QMainWindow):
         cut_text = describe_cut(self.info.frame_count, self.selections, mode,
                                 self._num_scale())
         self._set_cut_text(cut_text)
+        if self._thread is not None:
+            # Export running: selections may be edited for the next
+            # cut, but the status line belongs to the export until
+            # it finishes.
+            return
         try:
             from smartcut.smart_cut import (
                 make_adjusted_segment_times, make_cut_segments,
@@ -1024,16 +1050,20 @@ class MainWindow(QMainWindow):
             adjusted = make_adjusted_segment_times(segments, self.mc)
             cut_segments = make_cut_segments(self.mc, adjusted, False)
             fps = self.info.fps
-            first_start = adjusted[0][0]
-            last_end = adjusted[-1][1]
+            # Planned segments' own boundaries, not the adjusted keep
+            # times: a keep touching frame 0 / the last frame is
+            # adjusted to -10 / duration+10 sentinels no cut segment
+            # equals, which miscounted boundary recodes.
+            first_start = cut_segments[0].start_time if cut_segments else None
+            last_end = cut_segments[-1].end_time if cut_segments else None
             start = end = middle = whole = kept = 0
             for c in cut_segments:
                 n = int(round(float((c.end_time - c.start_time) * fps)))
                 kept += n
                 if not c.require_recode:
                     continue
-                at_start = c.start_time == first_start
-                at_end = c.end_time == last_end
+                at_start = first_start is not None and c.start_time == first_start
+                at_end = last_end is not None and c.end_time == last_end
                 if at_start and at_end:
                     whole += n
                 elif at_start:
@@ -1051,7 +1081,7 @@ class MainWindow(QMainWindow):
                         f"the kept range sits inside a single GOP of the source, "
                         f"so there is nothing that can be copied.")
             else:
-                copied = kept - (start + end + middle)
+                copied = kept - (start + end + middle + whole)
                 text = (f"Plan: {cut_text} Keeping {kept} frames. "
                         f"Re-encodes: {start} frames at the beginning, {end} at the end")
                 if middle:
@@ -1068,11 +1098,18 @@ class MainWindow(QMainWindow):
 
     # -------------------------------------------------------------- export
     def browse_output(self) -> None:
-        path, _ = QFileDialog.getSaveFileName(self, "Save as", self.out_edit.text(), MEDIA_FILTER)
+        # No OS overwrite prompt: start_export refuses to overwrite
+        # an existing file anyway, so confirming here only to be
+        # refused there was a double prompt.
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save as", self.out_edit.text(), MEDIA_FILTER,
+            options=QFileDialog.Option.DontConfirmOverwrite)
         if path:
             self.out_edit.setText(path)
 
     def start_export(self) -> None:
+        if self._thread is not None:
+            return
         if self._load_thread is not None:
             self.status_label.setText(
                 "Still loading - wait for the file to finish loading "
@@ -1120,6 +1157,7 @@ class MainWindow(QMainWindow):
             VideoExportMode.SMARTCUT, VideoExportQuality.LOSSLESS,
             speed=speed, source_bitrate=self.info.video_bitrate,
         )
+        self._export_snapshot = (list(self.selections), mode)
         self._worker = ExportWorker(self.info.path, segments, out_path, settings)
         self._thread = QThread(self)
         self._worker.moveToThread(self._thread)
@@ -1149,10 +1187,15 @@ class MainWindow(QMainWindow):
         self.cancel_btn.setEnabled(False)
         cut_text = ""
         scale = self._num_scale()
-        if self.info is not None and self.selections:
+        # Describe the selections that were exported, not whatever
+        # they were edited into while the export ran.
+        snapshot = self._export_snapshot
+        self._export_snapshot = None
+        selections, mode = snapshot if snapshot else (
+            self.selections, self.mode_combo.currentData())
+        if self.info is not None and selections:
             cut_text = describe_cut(
-                self.info.frame_count, self.selections,
-                self.mode_combo.currentData(), scale) + " "
+                self.info.frame_count, selections, mode, scale) + " "
             self._set_cut_text(cut_text.strip())
         kept = stats.get("frames_kept_approx", 0) * scale
         recoded = stats.get("frames_recoded_approx", 0) * scale
@@ -1180,6 +1223,7 @@ class MainWindow(QMainWindow):
     def _export_failed(self, message: str) -> None:
         self._thread = None
         self._worker = None
+        self._export_snapshot = None
         self.save_btn.setEnabled(True)
         self.cancel_btn.setEnabled(False)
         self.status_label.setText(message)

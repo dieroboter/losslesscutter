@@ -154,8 +154,13 @@ def smart_cut(media_container: MediaContainer, positive_segments: list[tuple[Fra
             # spans the whole output (kept range inside a single GOP) goes
             # to its own bucket - counting it as both beginning and end
             # would double-report the same frames.
-            first_start = adjusted_segment_times[0][0] if adjusted_segment_times else None
-            last_end = adjusted_segment_times[-1][1] if adjusted_segment_times else None
+            # Compare against the planned segments' own boundaries, not
+            # the adjusted keep times: make_adjusted_segment_times
+            # replaces a keep touching frame 0 / the last frame with
+            # -10 / duration+10 sentinels, which no cut segment ever
+            # equals, so boundary recodes were miscounted as middle/end.
+            first_start = cut_segments[0].start_time if cut_segments else None
+            last_end = cut_segments[-1].end_time if cut_segments else None
             start_frames = end_frames = middle_frames = whole_frames = 0
             for c in recode_segments:
                 n = int((c.end_time - c.start_time) * fps) if fps else 0

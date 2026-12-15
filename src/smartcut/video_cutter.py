@@ -38,6 +38,46 @@ def is_annexb(packet: Packet | bytes | None) -> bool:
         data = bytes(packet)
         return data[:3] == b'\0\0\x01' or data[:4] == b'\0\0\0\x01'
 
+# Deprecated full-range pixel formats. libx264/libx265 accept them,
+# but libvpx (VP8/VP9), libaom-av1, mpeg2video and mpeg4 refuse to
+# open with them, so a full-range source in those codecs failed every
+# export that needed a recode. The modern spelling is the limited
+# format plus color_range = JPEG; the sample data is unchanged.
+_DEPRECATED_YUVJ = {
+    'yuvj420p': 'yuv420p',
+    'yuvj422p': 'yuv422p',
+    'yuvj444p': 'yuv444p',
+}
+
+# x265 options scraped from a source's SEI that must not be forwarded
+# into the recode: 2-pass state (pass/stats point at a log file that
+# does not exist here), open GOP (recoded segments must be closed),
+# and rate control (the recode sets its own; lossless=1 alongside a
+# scraped crf/qp/bitrate conflicts).
+_X265_DROP_KEYS = {
+    'pass', 'stats', 'open-gop', 'no-open-gop', 'lossless',
+    'no-lossless', 'crf', 'qp', 'bitrate',
+}
+
+
+def _filter_x265_params(options_str: str) -> list[str]:
+    """Scraped x265 'options:' entries, minus the ones that break or
+    unclean a cut-point recode (see _X265_DROP_KEYS)."""
+    params = []
+    for o in options_str.split(' '):
+        if not o:
+            continue
+        if ':' in o:
+            o = o.replace(':', ',')
+        if '=' not in o:
+            o = o + '=1'
+        key = o.split('=', 1)[0]
+        if key in _X265_DROP_KEYS or key.startswith('vbv-'):
+            continue
+        params.append(o)
+    return params
+
+
 def copy_packet(p: Packet) -> Packet:
     # return p
     packet = Packet(bytes(p))
@@ -46,7 +86,8 @@ def copy_packet(p: Packet) -> Packet:
     packet.duration = p.duration
     # packet.pos = p.pos
     packet.time_base = p.time_base
-    packet.stream = p.stream
+    if p.stream is not None:
+        packet.stream = p.stream
     packet.is_keyframe = p.is_keyframe
     for side_data in p.iter_sidedata():
         packet.set_sidedata(side_data)
@@ -551,19 +592,23 @@ class VideoCutter:
             try:
                 if extradata is None:
                     raise ValueError("No extradata")
-                options_str = str(extradata.split(b'options: ')[1][:-1], 'ascii')
-                x265_params = options_str.split(' ')
-                for i, o in enumerate(x265_params):
-                    if ':' in o:
-                        x265_params[i] = o.replace(':', ',')
-                    if '=' not in o:
-                        x265_params[i] = o + '=1'
+                # The options string is NUL-terminated inside the SEI;
+                # stop there instead of trimming a byte off the end of
+                # the whole extradata. Entries that break the recode
+                # (2-pass state, open GOP, rate control) are dropped.
+                options_str = str(
+                    extradata.split(b'options: ', 1)[1].split(b'\x00', 1)[0],
+                    'ascii')
+                x265_params = _filter_x265_params(options_str)
             except Exception:
                 pass
 
             # Repeat headers. This should be the same as `global_headers = False`,
             # but for some reason setting this explicitly is necessary with x265.
             x265_params.append('repeat-headers=1')
+            # Recoded segments must be closed GOPs even when the
+            # source was encoded open-gop.
+            x265_params.append('no-open-gop=1')
 
             # Disable encoder info SEI. Since smartcut only re-encodes frames at cut points,
             # having x265 write its encoding settings would be misleading - it doesn't
@@ -660,8 +705,14 @@ class VideoCutter:
         muxing_codec = self.out_stream.codec_context
         enc_codec = cast(VideoCodecContext, CodecContext.create(self.codec_name, 'w'))
 
-        if muxing_codec.rate is not None:
-            enc_codec.rate = muxing_codec.rate
+        # A missing or zero declared rate must not reach the encoder
+        # (Fraction(1, rate) below raises on both); fall back to the
+        # stream's measured rates.
+        rate = muxing_codec.rate
+        if not rate and self.in_stream is not None:
+            rate = self.in_stream.average_rate or self.in_stream.guessed_rate
+        if rate:
+            enc_codec.rate = rate
         enc_codec.options.update(self.encoding_options)
         if 'q' in self.encoding_options:
             # The 'q' options entry alone does not put the MPEG-2 /
@@ -683,12 +734,27 @@ class VideoCutter:
 
         enc_codec.width = muxing_codec.width
         enc_codec.height = muxing_codec.height
-        enc_codec.pix_fmt = muxing_codec.pix_fmt
+        pix_fmt = _DEPRECATED_YUVJ.get(muxing_codec.pix_fmt, muxing_codec.pix_fmt)
+        enc_codec.pix_fmt = pix_fmt
+        # Color metadata follows the source, so recoded segments
+        # signal the same range/primaries/transfer/matrix as the
+        # copied material around them. A full-range source spelled
+        # yuvj* (see _DEPRECATED_YUVJ) forces JPEG range.
+        for attr in ('color_range', 'color_primaries', 'color_trc',
+                     'colorspace'):
+            try:
+                value = getattr(muxing_codec, attr, None)
+                if attr == 'color_range' and pix_fmt != muxing_codec.pix_fmt:
+                    value = 2  # AVCOL_RANGE_JPEG
+                if value is not None:
+                    setattr(enc_codec, attr, value)
+            except Exception:
+                pass
 
         if muxing_codec.sample_aspect_ratio is not None:
             enc_codec.sample_aspect_ratio = muxing_codec.sample_aspect_ratio
         if self.codec_name == 'mpeg2video':
-            enc_codec.time_base = Fraction(1, muxing_codec.rate)
+            enc_codec.time_base = Fraction(1, rate) if rate else Fraction(1, 25)
         else:
             enc_codec.time_base = self.out_time_base
 
@@ -723,9 +789,14 @@ class VideoCutter:
         if cut_segment.require_recode:
             packets = self.recode_segment(cut_segment)
         elif self._should_hybrid_recode_cra(cut_segment):
-            # CRA GOP with leading pictures: recode leading pics, remux rest
-            # Don't flush encoder - leading frames continue into existing encoder
-            packets = self.hybrid_recode_cra_segment(cut_segment)
+            # CRA GOP with leading pictures: recode leading pics, remux rest.
+            # Flush first: if the previous segment was a recode, its
+            # buffered frames are still in the encoder, and feeding
+            # this GOP's leading pictures into the same instance would
+            # let it reference/reorder across the cut. After a remux
+            # segment there is no encoder and this is a no-op.
+            packets = self.flush_encoder()
+            packets.extend(self.hybrid_recode_cra_segment(cut_segment))
             # Update tracking variables (same as remux path)
             self.last_remuxed_segment_gop_index = cut_segment.gop_index
             self.is_first_remuxed_segment = False
@@ -781,11 +852,14 @@ class VideoCutter:
 
             out_tb = self.out_time_base if self.codec_name != 'mpeg2video' else self.enc_codec.time_base
 
-            frame.pts = int(frame.pts - s.start_time / in_tb)
-
-            frame.pts = int(frame.pts * in_tb / out_tb)
+            # Exact Fraction math, rounded once. Three separate int()
+            # truncations (subtract, rescale, offset) each dropped up
+            # to a tick; when the time bases differ (MKV 1/1000 in,
+            # 1/25 out) consecutive frames could collide onto one pts
+            # and get bumped a full tick late by the guard below.
+            pts_sec = frame.pts * in_tb - s.start_time + self.segment_start_in_output
+            frame.pts = round(pts_sec / out_tb)
             frame.time_base = out_tb
-            frame.pts = int(frame.pts + self.segment_start_in_output / out_tb)
 
             if frame.pts <= self.enc_last_pts:
                 frame.pts = int(self.enc_last_pts + 1)
@@ -914,6 +988,7 @@ class VideoCutter:
             self.enc_last_pts = frame.pts
 
             frame.pict_type = PictureType.NONE
+            frame = self._scale_frame_if_needed(frame)
             result_packets.extend(self.enc_codec.encode(frame))
 
         result_packets.extend(self.flush_encoder())
@@ -959,20 +1034,27 @@ class VideoCutter:
         return result_packets
 
     def _scale_frame_if_needed(self, frame: VideoFrame) -> VideoFrame:
-        """Scale frame to encoder dimensions if needed, using bilinear interpolation.
+        """Scale/convert frame to the encoder's dimensions and pixel
+        format if needed, using bilinear interpolation.
 
-        Stays in the same pixel format (no YUV->RGB conversion).
+        The format conversion covers full-range sources: decoded
+        frames arrive as yuvj420p while the encoder is set to
+        yuv420p + JPEG range (see _DEPRECATED_YUVJ), and encoders
+        that reject yuvj420p also reject yuvj420p frames.
         """
         if self.enc_codec is None:
             return frame
 
-        if frame.width == self.enc_codec.width and frame.height == self.enc_codec.height:
+        if (frame.width == self.enc_codec.width
+                and frame.height == self.enc_codec.height
+                and frame.format.name == self.enc_codec.pix_fmt):
             return frame
 
-        # reformat() preserves pts/time_base and keeps pixel format unchanged
+        # reformat() preserves pts/time_base
         return frame.reformat(
             width=self.enc_codec.width,
             height=self.enc_codec.height,
+            format=self.enc_codec.pix_fmt,
             interpolation='BILINEAR'
         )
 
@@ -992,28 +1074,49 @@ class VideoCutter:
                 # Saved packet is before our target, clear it
                 self.demux_saved_packet = None
 
-        for packet in self.demux_iter:
-            in_dts = packet.dts if packet.dts is not None else -100_000_000
+        seeks = 0
+        while True:
+            seeked = False
+            for packet in self.demux_iter:
+                in_dts = packet.dts if packet.dts is not None else -100_000_000
 
-            # Skip packets before target_dts
-            if packet.pts is None or in_dts < target_dts:
-                diff = (target_dts - in_dts) * self.in_time_base
-                if in_dts > 0 and diff > 120:
-                    t = int(target_dts - 30 / self.in_time_base)
-                    # print(f"Seeking to skip a gap: {float(t * tb)}")
-                    self.input_av_container.seek(t, stream = self.in_stream)
-                    # Clear saved packet after seek since iterator position changed
-                    self.demux_saved_packet = None
-                continue
+                # Skip packets before target_dts
+                if packet.pts is None or in_dts < target_dts:
+                    diff = (target_dts - in_dts) * self.in_time_base
+                    if in_dts > 0 and diff > 120 and seeks < 3:
+                        t = int(target_dts - 30 / self.in_time_base)
+                        try:
+                            self.input_av_container.seek(
+                                max(0, t), stream=self.in_stream)
+                        except Exception:
+                            # Seek refused: keep scanning sequentially;
+                            # the skip check above still lands on the
+                            # right packet, just slower.
+                            seeks = 3
+                            continue
+                        seeks += 1
+                        # Clear saved packet after seek since iterator
+                        # position changed, and recreate the iterator:
+                        # an existing demux iterator does not honor a
+                        # seek done behind its back (fetch_frame notes
+                        # the same), so restart the loop on a fresh one.
+                        self.demux_saved_packet = None
+                        self.demux_iter = self.input_av_container.demux(
+                            self.in_stream)
+                        seeked = True
+                        break
+                    continue
 
-            # Check if packet exceeds end_dts
-            if in_dts > end_dts:
-                # Save this packet for next call and stop iteration
-                self.demux_saved_packet = packet
+                # Check if packet exceeds end_dts
+                if in_dts > end_dts:
+                    # Save this packet for next call and stop iteration
+                    self.demux_saved_packet = packet
+                    return
+
+                # Packet is in our target range, yield it
+                yield packet
+            if not seeked:
                 return
-
-            # Packet is in our target range, yield it
-            yield packet
 
     def fetch_frame(self, gop_start_dts: int, gop_end_dts: int, end_time: Fraction, decoder_priming_dts: int | None = None, collect_packets: list[Packet] | None = None) -> Generator[VideoFrame, None, None]:
         # Check if previous iteration consumed exactly to this GOP start

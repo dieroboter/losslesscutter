@@ -31,6 +31,9 @@ except Exception:  # PySide6-Addons not installed
 OUT_RATE = 48000
 OUT_CHANNELS = 2
 _BYTES_PER_SAMPLE = 2  # s16
+# Channel count -> PyAV resampler layout, for devices whose
+# preferred format is not stereo.
+_LAYOUTS = {1: "mono", 2: "stereo", 4: "quad", 6: "5.1", 8: "7.1"}
 _PUMP_MS = 20
 _BUFFER_BYTES = 1 << 15
 # End-of-track slack for the processed-time check in _track_finished:
@@ -58,7 +61,14 @@ class PcmDecoder:
         self._resampler = self._new_resampler()
 
     def _new_resampler(self) -> av.AudioResampler:
-        layout = "stereo" if self.channels == 2 else "mono"
+        # The layout must match the sink's channel count exactly:
+        # when the device rejects 48 kHz stereo and prefers a
+        # multichannel format, feeding mono PCM into a 6-channel
+        # sink played everything 6x too fast.
+        layout = _LAYOUTS.get(self.channels)
+        if layout is None:
+            raise ValueError(
+                f"Unsupported audio channel count: {self.channels}")
         return av.AudioResampler(format="s16", layout=layout, rate=self.rate)
 
     def close(self) -> None:
@@ -110,8 +120,13 @@ class PcmDecoder:
                 f_dur = frame.samples / frame.sample_rate
                 if f_start + f_dur <= start_time:
                     continue
-                if not armed and f_start < start_time:
-                    drop = int(round((start_time - f_start) * self.rate))
+                if not armed:
+                    # First kept frame decides the head trim. Arm
+                    # unconditionally: a later out-of-order frame
+                    # starting before start_time must not trigger
+                    # trimming mid-playback.
+                    if f_start < start_time:
+                        drop = int(round((start_time - f_start) * self.rate))
                     armed = True
             for out in self._resampler.resample(frame):
                 data = out.to_ndarray().tobytes()

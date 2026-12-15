@@ -121,6 +121,11 @@ def probe_media(path: str, progress_cb=None) -> tuple[MediaInfo, MediaContainer]
         raise ValueError("No video stream found in this file.")
     vs = mc.video_stream
     frame_count = int(len(mc.video_frame_times))
+    if frame_count <= 0:
+        # Stream header but no frames (truncated file): the window
+        # would clamp show_frame(0) to frame -1 and crash.
+        mc.close()
+        raise ValueError("No video frames found in this file.")
     duration = Fraction(mc.duration)
     fps = effective_fps(vs.average_rate or vs.guessed_rate,
                         frame_count, duration)

@@ -291,7 +291,12 @@ class MediaContainer:
                 stream = av_container.streams[stream_idx]
                 if stream.time_base is None:
                     continue
-                stream_duration = Fraction(max_pts) * stream.time_base
+                # max_pts is absolute; duration is a length, so the
+                # container start offset comes off. Without this a
+                # stream whose PTS starts above 0 (broadcast TS/VOB
+                # with no header duration) inflates duration by the
+                # whole start offset.
+                stream_duration = Fraction(max_pts) * stream.time_base - self.start_time
                 if stream_duration > self.duration:
                     self.duration = stream_duration
 

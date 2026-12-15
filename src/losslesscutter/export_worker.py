@@ -12,13 +12,29 @@ from smartcut.video_cutter import VideoSettings
 
 
 class _Progress:
-    """Matches the engine's ProgressCallback protocol (emit(int percent))."""
+    """Adapts the engine's progress protocol to 0..100 percent.
+
+    smart_cut does not emit percentages: its first emit is the total
+    segment count, and later emits are the index of the segment about
+    to be processed (0..total). Forwarding those raw values to a
+    0..100 progress bar made it jump to the segment count, fall back
+    to 0, crawl, and snap to 100 at the end."""
 
     def __init__(self, signal):
         self._signal = signal
+        self._total: int | None = None
+        self._last_pct = -1
 
     def emit(self, value: int) -> None:
-        self._signal.emit(int(value))
+        if self._total is None:
+            self._total = max(1, int(value))
+            self._last_pct = 0
+            self._signal.emit(0)
+            return
+        pct = max(0, min(100, int(int(value) * 100 / self._total)))
+        if pct != self._last_pct:
+            self._last_pct = pct
+            self._signal.emit(pct)
 
 
 class ExportWorker(QObject):

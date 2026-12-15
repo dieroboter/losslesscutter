@@ -49,10 +49,17 @@ class PassthruAudioCutter:
         self.segment_start_in_output = initial_position
         self.prev_dts = initial_prev_dts
         self.prev_pts = initial_prev_pts
+        self._segments_done = 0
 
     def segment(self, cut_segment: CutSegment) -> list[Packet]:
         in_tb = cast(Fraction, self.track.av_stream.time_base)
-        if cut_segment.start_time <= 0:
+        if cut_segment.start_time <= 0 and self._segments_done == 0:
+            # Keep starts at the beginning: include audio from the
+            # first packet, whose pts can sit before 0 (AAC priming).
+            # Only the first segment gets this: with a negative
+            # container start_time, later segments can also have
+            # start_time <= 0, and resetting those to packet 0
+            # duplicated the audio from the start.
             start = 0
         else:
             start_pts = round(cut_segment.start_time / in_tb)
@@ -75,10 +82,15 @@ class PassthruAudioCutter:
             if packet.dts <= self.prev_dts:
                 print("Correcting for too low dts in audio passthru")
                 packet.dts = self.prev_dts + 1
+            if packet.pts < packet.dts:
+                # Independent upward clamps can leave DTS > PTS, which
+                # strict muxers reject.
+                packet.pts = packet.dts
             self.prev_pts = packet.pts
             self.prev_dts = packet.dts
             packets.append(packet)
 
+        self._segments_done += 1
         self.segment_start_in_output += cut_segment.end_time - cut_segment.start_time
         return packets
 
@@ -135,10 +147,13 @@ class SubtitleCutter:
         # Good: simple, Bad: 1) if start is cut it's not shown at all 2) we can show a subtitle for too long if there is cut after it's shown
         while self.current_packet_i < len(self.packets):
             p = self.packets[self.current_packet_i]
-            if p.pts < segment_start_pts:
+            if p.pts is None or p.pts < segment_start_pts:
                 self.current_packet_i += 1
             elif p.pts >= segment_start_pts and p.pts < segment_end_pts:
-                out_packets.append(p)
+                # Clone: the loop below rewrites stream/pts/dts, and
+                # mutating the container's own packets would corrupt
+                # their timestamps for any later export.
+                out_packets.append(copy_packet(p))
                 self.current_packet_i += 1
             else:
                 break

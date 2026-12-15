@@ -2,7 +2,11 @@
 ; Wraps the portable build in dist\LosslessCutter (see build_portable.py).
 
 #define MyAppName "LosslessCutter"
+; make_release.ps1 passes /DMyAppVersion=<version from __init__.py>;
+; this fallback only applies when compiling the script by hand.
+#ifndef MyAppVersion
 #define MyAppVersion "1.4.2"
+#endif
 #define MyAppPublisher "dieroboter"
 #define MyAppURL "https://github.com/dieroboter/losslesscutter"
 #define MyAppExeName "LosslessCutter.exe"

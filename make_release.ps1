@@ -182,7 +182,10 @@ if (-not $iscc) {
     Fail "ISCC.exe (Inno Setup 6) not found - install Inno Setup or add it to PATH."
 }
 Write-Host "Building installer with $iscc ..."
-& $iscc (Join-Path $root "losslesscutter.iss")
+# Pass the version read from __init__.py so the installer name can
+# never disagree with the portable zip's (the .iss define is only a
+# fallback for compiling it by hand).
+& $iscc "/DMyAppVersion=$ver" (Join-Path $root "losslesscutter.iss")
 if ($LASTEXITCODE -ne 0) { Fail "Inno Setup compile failed." }
 
 $setup = Join-Path $root "LosslessCutter-$ver-setup.exe"

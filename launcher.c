@@ -8,10 +8,32 @@
 #include <stdlib.h>
 
 static void append_quoted(wchar_t *dst, size_t cap, const wchar_t *arg) {
+    /* Standard Windows command-line quoting: backslashes are literal
+       except before a quote, where they must be doubled, and a quote
+       itself is escaped with a backslash. Without the doubling, an
+       argument ending in a backslash (e.g. a folder path) escaped
+       the closing quote and merged with the next argument. */
     size_t len = wcslen(dst);
     if (len + 1 < cap) { dst[len++] = L'"'; dst[len] = 0; }
-    for (const wchar_t *p = arg; *p; p++) {
-        if (*p == L'"' && len + 2 < cap) { dst[len++] = L'\\'; }
+    size_t backslashes = 0;
+    for (const wchar_t *p = arg; ; p++) {
+        if (*p == L'\\') {
+            backslashes++;
+            continue;
+        }
+        if (*p == L'"' || *p == 0) {
+            size_t emit = backslashes * 2 + (*p == L'"' ? 1 : 0);
+            while (emit-- > 0 && len + 1 < cap) {
+                dst[len++] = L'\\'; dst[len] = 0;
+            }
+            backslashes = 0;
+            if (*p == 0) break;
+        } else {
+            while (backslashes-- > 0 && len + 1 < cap) {
+                dst[len++] = L'\\'; dst[len] = 0;
+            }
+            backslashes = 0;
+        }
         if (len + 1 < cap) { dst[len++] = *p; dst[len] = 0; }
     }
     if (len + 1 < cap) { dst[len++] = L'"'; dst[len] = 0; }
