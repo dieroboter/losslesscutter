@@ -197,6 +197,7 @@ class MediaContainer:
                         max_end_pts_by_stream[stream_idx] = end_pts
                 if packet.stream.type == 'video' and self.video_stream:
 
+                    is_safe_keyframe = False
                     if packet.is_keyframe:
                         nal_type = None
                         if is_h265:
@@ -257,8 +258,16 @@ class MediaContainer:
                                 self.gop_leading_end_dts.append(None)
                                 self.gop_has_rasl.append(False)
 
-                    elif tracking_leading_in_cra and is_h265:
-                        # Check if this non-keyframe packet is a leading picture
+                    # Independent if, not elif: an unsafe keyframe
+                    # (is_keyframe but not a safe NAL type) arriving
+                    # while tracking must still be evaluated as the
+                    # possible first non-leading picture. A safe
+                    # keyframe just finalized/started tracking above
+                    # and is excluded.
+                    if (tracking_leading_in_cra and is_h265
+                            and not (packet.is_keyframe
+                                     and is_safe_keyframe)):
+                        # Check if this packet is a leading picture
                         packet_nal_type = get_h265_nal_unit_type(bytes(packet))
                         if is_leading_picture_nal_type(packet_nal_type):
                             current_gop_has_leading = True

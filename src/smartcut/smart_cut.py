@@ -4,6 +4,7 @@ from fractions import Fraction
 from typing import Protocol, TypeAlias
 
 import av
+import numpy as np
 from av.container.output import OutputContainer
 from av.packet import Packet
 
@@ -43,6 +44,22 @@ StreamGeneratorFactory: TypeAlias = Callable[[OutputContainer], StreamGenerator]
 
 class CancelObject:
     cancelled: bool = False
+
+
+def segment_frame_count(media_container: MediaContainer, c: CutSegment,
+                        fps: Fraction) -> int:
+    """Actual video frames in [c.start_time, c.end_time).
+
+    Duration x fps overcounts when audio outlasts video (the final
+    segment's end extends to the container duration) and drifts on
+    VFR; counting frame times is exact.
+    """
+    times = getattr(media_container, "video_frame_times", None)
+    if times is not None and len(times) > 0:
+        lo = int(np.searchsorted(times, c.start_time, side="left"))
+        hi = int(np.searchsorted(times, c.end_time, side="left"))
+        return max(0, hi - lo)
+    return round((c.end_time - c.start_time) * fps) if fps else 0
 
 
 def make_adjusted_segment_times(positive_segments: list[tuple[Fraction, Fraction]], media_container: MediaContainer) -> list[tuple[Fraction, Fraction]]:
@@ -167,10 +184,7 @@ def smart_cut(media_container: MediaContainer, positive_segments: list[tuple[Fra
             last_end = cut_segments[-1].end_time if cut_segments else None
             start_frames = end_frames = middle_frames = whole_frames = 0
             for c in recode_segments:
-                # round(), matching the GUI plan readout: int()
-                # truncation reported 10 frames here for a segment
-                # the plan called 11 (11 x 41.666 ms at 24 fps).
-                n = round((c.end_time - c.start_time) * fps) if fps else 0
+                n = segment_frame_count(media_container, c, fps)
                 at_start = first_start is not None and c.start_time == first_start
                 at_end = last_end is not None and c.end_time == last_end
                 if at_start and at_end:
@@ -187,7 +201,9 @@ def smart_cut(media_container: MediaContainer, positive_segments: list[tuple[Fra
             stats_out['frames_recoded_whole'] = whole_frames
             stats_out['frames_recoded_approx'] = (
                 start_frames + end_frames + middle_frames + whole_frames)
-            stats_out['frames_kept_approx'] = round(sum((c.end_time - c.start_time) * fps for c in cut_segments)) if fps else 0
+            stats_out['frames_kept_approx'] = sum(
+                segment_frame_count(media_container, c, fps)
+                for c in cut_segments)
             stats_out['frames_total'] = int(len(media_container.video_frame_times)) if media_container.video_stream is not None else 0
         except Exception:
             pass
@@ -283,6 +299,15 @@ def smart_cut(media_container: MediaContainer, positive_segments: list[tuple[Fra
                 # check the cancel object); fall through to the
                 # partial-file cleanup below.
                 pass
+            finally:
+                # VideoCutter holds a private input container that
+                # finish() normally closes; on cancel/exception
+                # finish() is skipped and the open handle would
+                # lock the source file on Windows until GC.
+                for g in generators:
+                    close = getattr(g, "close", None)
+                    if close is not None:
+                        close()
             if progress is not None:
                 progress.emit(previously_done_segments)
 

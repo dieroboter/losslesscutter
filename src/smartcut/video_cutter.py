@@ -166,6 +166,24 @@ def create_video_output_stream(
             out_stream.metadata.update(in_stream.metadata)
             out_stream.disposition = cast(Disposition, in_stream.disposition.value)
             out_stream.time_base = in_stream.time_base
+            # add_stream does not carry these over (the template
+            # path does): without extradata the remuxed segments
+            # lack av1C, and without pix_fmt a 10-bit source
+            # recodes as 8-bit.
+            in_ctx = in_stream.codec_context
+            out_ctx = out_stream.codec_context
+            if in_ctx.pix_fmt:
+                out_ctx.pix_fmt = in_ctx.pix_fmt
+            if in_ctx.extradata:
+                out_ctx.extradata = in_ctx.extradata
+            for attr in ("color_range", "color_primaries",
+                         "color_trc", "colorspace"):
+                val = getattr(in_ctx, attr, None)
+                if val is not None:
+                    try:
+                        setattr(out_ctx, attr, val)
+                    except Exception:
+                        pass
             codec_name = mapped_codec_name
         else:
             # Copy the stream if no mapping needed
@@ -480,6 +498,12 @@ class VideoCutter:
         self.is_first_remuxed_segment = True
         # Track decoder continuity between GOPs: last GOP end DTS consumed
         self._last_fetch_end_dts: int | None = None
+        # End DTS of the GOP most recently demuxed in full into
+        # frame_buffer (decoder flushed). A second segment in that
+        # same GOP must drain the buffer, not re-demux: re-decoding
+        # into a flushed decoder raises EOFError, and into the
+        # populated buffer duplicates frames.
+        self._gop_drained_end_dts: int | None = None
 
     def init_encoder(self) -> None:
         self.encoder_inited = True
@@ -721,6 +745,20 @@ class VideoCutter:
         rate = muxing_codec.rate
         if not rate and self.in_stream is not None:
             rate = self.in_stream.average_rate or self.in_stream.guessed_rate
+        # A declared rate can be the stream time base in disguise
+        # ("1000 fps" from a 1/1000 time base when no frame rate is
+        # declared); mpeg2video refuses to open at such a rate.
+        # When it wildly disagrees with frame count over duration,
+        # use the measured rate.
+        try:
+            n_frames = len(self.media_container.video_frame_times)
+            duration = Fraction(self.media_container.duration)
+            if n_frames > 0 and duration > 0:
+                actual = Fraction(n_frames, 1) / duration
+                if not rate or not (Fraction(1, 2) <= rate / actual <= 2):
+                    rate = actual
+        except Exception:
+            pass
         if rate:
             enc_codec.rate = rate
         enc_codec.options.update(self.encoding_options)
@@ -832,12 +870,20 @@ class VideoCutter:
 
         return packets
 
+    def close(self) -> None:
+        if self.input_av_container is not None:
+            try:
+                self.input_av_container.close()
+            except Exception:
+                pass
+            self.input_av_container = None
+
     def finish(self) -> list[Packet]:
         packets = self.flush_encoder()
         for packet in packets:
             self._fix_packet_timestamps(packet)
 
-        self.input_av_container.close()
+        self.close()
 
         return packets
 
@@ -1044,7 +1090,11 @@ class VideoCutter:
         # Remux: collected packets (CRA, leading already filtered in fetch_frame) + trailing
         # Handle in one loop with same timing as remux_segment
         remux_packets = list(collected_packets)
-        remux_packets.extend(self.fetch_packet(leading_end_dts, s.gop_end_dts))
+        # When the CRA packet is also the GOP's last, fetch_frame
+        # already collected it; fetching again would seek back
+        # and append it a second time.
+        if leading_end_dts < s.gop_end_dts:
+            remux_packets.extend(self.fetch_packet(leading_end_dts, s.gop_end_dts))
 
         for packet in remux_packets:
             pts = packet.pts if packet.pts else 0
@@ -1203,13 +1253,41 @@ class VideoCutter:
         if self.frame_buffer_gop_dts != gop_start_dts and not continuous:
             self.frame_buffer = []
             self.frame_buffer_gop_dts = gop_start_dts
+            self._gop_drained_end_dts = None
             self.decoder.flush_buffers()
+
+        # Same GOP already demuxed in full by a previous segment:
+        # its remaining frames are in frame_buffer and the decoder
+        # is flushed. Drain the buffer only; fetching again would
+        # seek back and re-decode duplicates (or crash on the
+        # flushed decoder). If only part of the GOP was drained
+        # (hybrid leading pictures), reset and decode it afresh.
+        if (self.frame_buffer_gop_dts == gop_start_dts
+                and self._gop_drained_end_dts is not None):
+            if (self._gop_drained_end_dts >= gop_end_dts
+                    and collect_packets is None):
+                while self.frame_buffer:
+                    next_frame = self.frame_buffer[0]
+                    frame = next_frame.frame
+                    frame_time_base = frame.time_base if frame.time_base is not None else self.in_time_base
+                    if (next_frame.pts is not None
+                            and next_frame.pts * frame_time_base < end_time):
+                        heapq.heappop(self.frame_buffer)
+                        yield frame
+                    else:
+                        break
+                return
+            self.frame_buffer = []
+            self._gop_drained_end_dts = None
+            self.decoder.flush_buffers()
+            self._seek_back(gop_start_dts)
 
         # If asked to start earlier than GOP, seek and clear state (skip if continuous)
         if start_dts < gop_start_dts and not continuous:
             try:
                 self.decoder.flush_buffers()
                 self.frame_buffer = []
+                self._gop_drained_end_dts = None
                 # Seek well before the priming point, clamped at 0:
                 # start_dts is a DTS (seek takes PTS-domain values,
                 # and DTS can be negative near the start), and
@@ -1245,8 +1323,14 @@ class VideoCutter:
                 if should_collect:
                     collect_packets.append(copy_packet(packet))
 
-            # Decode packet and add frames to buffer
-            for frame in self.decoder.decode(packet):
+            # Decode packet and add frames to buffer. One corrupt
+            # packet must not abort the export; skip it like the
+            # preview and audio paths do.
+            try:
+                frames = self.decoder.decode(packet)
+            except av.error.InvalidDataError:
+                frames = []
+            for frame in frames:
                 heap_item = FrameHeapItem(frame.pts, frame)
                 heapq.heappush(self.frame_buffer, heap_item)
 
@@ -1268,6 +1352,11 @@ class VideoCutter:
                        return
                 else:
                     break
+
+        # The GOP is fully demuxed into frame_buffer; a later
+        # segment in the same GOP drains the buffer (above)
+        # instead of fetching again.
+        self._gop_drained_end_dts = gop_end_dts
 
         # Final flush of the decoder
         try:

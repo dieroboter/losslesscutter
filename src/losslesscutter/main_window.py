@@ -17,7 +17,8 @@ from datetime import date
 from fractions import Fraction
 
 from PySide6.QtCore import (
-    QEvent, QEventLoop, QSettings, QSize, Qt, QThread, QTimer, Signal,
+    QEvent, QEventLoop, QMetaObject, QSettings, QSize, Qt, QThread,
+    QTimer, Signal,
 )
 from PySide6.QtGui import QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
@@ -108,6 +109,7 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self.goto_edit.installEventFilter(self)
+        self.out_edit.installEventFilter(self)
         self._build_shortcuts()
         self._play_timer = QTimer(self)
         self._play_timer.setSingleShot(True)
@@ -465,6 +467,11 @@ class MainWindow(QMainWindow):
         self.status_label.setText("Ready")
 
     def _on_loaded(self, info, mc) -> None:
+        # Transport stayed enabled during the background scan, so
+        # the previous file may be playing right now; stop it
+        # before swapping mc/player or its audio clock would
+        # drive the new file's preview.
+        self._stop_play()
         self._load_thread = None
         self._load_worker = None
         self._clear_wait_cursor()
@@ -676,6 +683,8 @@ class MainWindow(QMainWindow):
         # labels or empty areas reach this handler) also releases it.
         if self.goto_edit.hasFocus():
             self.goto_edit.clearFocus()
+        if self.out_edit.hasFocus():
+            self.out_edit.clearFocus()
         super().mousePressEvent(event)
 
     def eventFilter(self, obj, event) -> bool:
@@ -690,10 +699,11 @@ class MainWindow(QMainWindow):
             # here; refitting from the stored image is cheap and the
             # subsequent show_frame keeps everything in sync.
             self._fit_preview_pixmap()
-        if (obj is getattr(self, "goto_edit", None)
+        if (obj in (getattr(self, "goto_edit", None),
+                    getattr(self, "out_edit", None))
                 and event.type() == QEvent.Type.KeyPress
                 and event.key() == Qt.Key.Key_Escape):
-            self.goto_edit.clearFocus()
+            obj.clearFocus()
             return True
         return super().eventFilter(obj, event)
 
@@ -786,6 +796,7 @@ class MainWindow(QMainWindow):
         self._audio = AudioPlayer()
         self._audio_thread = QThread(self)
         self._audio.moveToThread(self._audio_thread)
+        self._audio_thread.finished.connect(self._audio.deleteLater)
         self._audio_play_cmd.connect(self._audio.play)
         self._audio_stop_cmd.connect(self._audio.stop)
         self._audio_volume_cmd.connect(self._audio.set_volume)
@@ -929,8 +940,14 @@ class MainWindow(QMainWindow):
         self._audio_mute_cmd.emit(muted)
 
     def _shutdown_audio(self) -> None:
-        self._audio_stop_cmd.emit()
         if self._audio_thread is not None and self._audio_thread.isRunning():
+            if self._audio is not None:
+                # Blocking: a queued stop() can lose the race with
+                # quit() and never run, leaving the sink and the
+                # decoder's container open.
+                QMetaObject.invokeMethod(
+                    self._audio, "stop",
+                    Qt.ConnectionType.BlockingQueuedConnection)
             self._audio_thread.quit()
             self._audio_thread.wait(2000)
 
@@ -965,6 +982,15 @@ class MainWindow(QMainWindow):
             if thread.isRunning():
                 thread.quit()
                 thread.wait(10000)
+        # Release the source file handles even when the window is
+        # closed without the process exiting.
+        if self._player is not None:
+            self._player.close()
+        if self.mc is not None:
+            try:
+                self.mc.close()
+            except Exception:
+                pass
         super().closeEvent(event)
 
     def _play_tick(self) -> None:
@@ -1092,6 +1118,7 @@ class MainWindow(QMainWindow):
         try:
             from smartcut.smart_cut import (
                 make_adjusted_segment_times, make_cut_segments,
+                segment_frame_count,
             )
             segments = positive_segments(self.mc, self.selections, mode)
             if not segments:
@@ -1108,7 +1135,10 @@ class MainWindow(QMainWindow):
             last_end = cut_segments[-1].end_time if cut_segments else None
             start = end = middle = whole = kept = 0
             for c in cut_segments:
-                n = int(round(float((c.end_time - c.start_time) * fps)))
+                # Actual frame count, not duration x fps: the last
+                # segment's end extends to the container duration,
+                # which overcounts when audio outlasts video.
+                n = segment_frame_count(self.mc, c, fps)
                 kept += n
                 if not c.require_recode:
                     continue

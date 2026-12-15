@@ -44,6 +44,8 @@ class PassthruAudioCutter:
     ) -> None:
         self.track = media_container.audio_tracks[track_index]
         self.out_stream = out_stream
+        self.media_start_time = getattr(
+            media_container, "start_time", Fraction(0))
 
         # Output position state - can be set for joining multiple files
         self.segment_start_in_output = initial_position
@@ -53,9 +55,12 @@ class PassthruAudioCutter:
 
     def segment(self, cut_segment: CutSegment) -> list[Packet]:
         in_tb = cast(Fraction, self.track.av_stream.time_base)
-        if cut_segment.start_time <= 0 and self._segments_done == 0:
+        if (cut_segment.start_time <= self.media_start_time
+                and self._segments_done == 0):
             # Keep starts at the beginning: include audio from the
-            # first packet, whose pts can sit before 0 (AAC priming).
+            # first packet, whose pts can sit before the first
+            # video frame (AAC priming; on TS/VOB the container
+            # start_time is well above 0).
             # Only the first segment gets this: with a negative
             # container start_time, later segments can also have
             # start_time <= 0, and resetting those to packet 0
@@ -74,8 +79,8 @@ class PassthruAudioCutter:
             packet = copy_packet(p)
             # packet = p
             packet.stream = self.out_stream
-            packet.pts = int(p.pts + (self.segment_start_in_output - cut_segment.start_time) / in_tb)
-            packet.dts = int(p.dts + (self.segment_start_in_output - cut_segment.start_time) / in_tb)
+            packet.pts = round(p.pts + (self.segment_start_in_output - cut_segment.start_time) / in_tb)
+            packet.dts = round(p.dts + (self.segment_start_in_output - cut_segment.start_time) / in_tb)
             if packet.pts <= self.prev_pts:
                 print("Correcting for too low pts in audio passthru")
                 packet.pts = self.prev_pts + 1
@@ -137,8 +142,8 @@ class SubtitleCutter:
 
     def segment(self, cut_segment: CutSegment) -> list[Packet]:
         in_tb = cast(Fraction, self.in_stream.time_base)
-        segment_start_pts = int(cut_segment.start_time / in_tb)
-        segment_end_pts = int(cut_segment.end_time / in_tb)
+        segment_start_pts = round(cut_segment.start_time / in_tb)
+        segment_end_pts = round(cut_segment.end_time / in_tb)
 
         out_packets = []
 
@@ -160,7 +165,7 @@ class SubtitleCutter:
 
         for packet in out_packets:
             packet.stream = self.out_stream
-            packet.pts = int(packet.pts - segment_start_pts + self.segment_start_in_output / in_tb)
+            packet.pts = round(packet.pts - segment_start_pts + self.segment_start_in_output / in_tb)
 
             if packet.pts < self.prev_pts:
                 print("Correcting for too low pts in subtitle passthru. This should not happen.")

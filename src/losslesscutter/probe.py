@@ -48,7 +48,7 @@ def estimate_video_bitrate(path: str) -> int | None:
                 return None
             total = 0
             first_pts: int | None = None
-            last_end = 0
+            last_end: int | None = None
             count = 0
             for p in c.demux(vs):
                 if p.pts is None:
@@ -57,11 +57,12 @@ def estimate_video_bitrate(path: str) -> int | None:
                     first_pts = p.pts
                 total += p.size
                 count += 1
-                last_end = max(last_end, p.pts + (p.duration or 0))
+                end = p.pts + (p.duration or 0)
+                last_end = end if last_end is None else max(last_end, end)
                 span = float((last_end - first_pts) * vs.time_base)
                 if span >= 10.0 or count >= 20000:
                     break
-            if first_pts is None:
+            if first_pts is None or last_end is None:
                 return None
             dur = float((last_end - first_pts) * vs.time_base)
             return int(total * 8 / dur) if dur > 0 else None

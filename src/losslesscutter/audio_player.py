@@ -113,6 +113,7 @@ class PcmDecoder:
         self._resampler = self._new_resampler()
         frame_bytes = self.channels * _BYTES_PER_SAMPLE
         drop = 0          # samples still to trim from the head
+        silence = 0       # silent samples to prepend (late audio)
         armed = False     # drop computed from the first kept frame
         for frame in self._frames():
             if frame.pts is not None:
@@ -127,7 +128,19 @@ class PcmDecoder:
                     # trimming mid-playback.
                     if f_start < start_time:
                         drop = int(round((start_time - f_start) * self.rate))
+                    elif f_start > start_time:
+                        # Audio begins after the requested position
+                        # (track starts late, or the seek landed
+                        # forward): pad with silence so the player's
+                        # media clock stays aligned instead of the
+                        # video lagging by the gap.
+                        silence = int(round(
+                            (f_start - start_time) * self.rate))
                     armed = True
+            while silence > 0:
+                n = min(silence, self.rate // 2)
+                yield bytes(n * frame_bytes)
+                silence -= n
             for out in self._resampler.resample(frame):
                 data = out.to_ndarray().tobytes()
                 if drop:

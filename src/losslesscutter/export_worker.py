@@ -58,7 +58,13 @@ class ExportWorker(QObject):
     def run(self) -> None:
         mc = None
         try:
-            mc = MediaContainer(self._path)
+            # progress_cb returning False aborts the scan with
+            # InterruptedError, so Cancel/close during the
+            # pre-export scan of a long file does not wait it out.
+            mc = MediaContainer(
+                self._path,
+                progress_cb=lambda _frac: not self._cancel.cancelled,
+            )
             stats: dict = {}
             # All audio tracks passthrough (the engine exports no audio at
             # all unless this is passed explicitly).
@@ -79,6 +85,8 @@ class ExportWorker(QObject):
                 self.failed.emit(f"Export failed: {err}")
             else:
                 self.succeeded.emit(stats, self._out_path)
+        except InterruptedError:
+            self.failed.emit("Export cancelled.")
         except Exception as exc:  # engine raises for unsupported streams etc.
             self.failed.emit(f"Export failed: {exc}")
         finally:
