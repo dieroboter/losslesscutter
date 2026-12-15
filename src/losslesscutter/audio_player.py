@@ -59,7 +59,13 @@ class PcmDecoder:
         self.channels = channels
         start = self._container.start_time
         self.start_offset = (start / av.time_base) if start is not None else 0.0
-        self._resampler = self._new_resampler()
+        try:
+            self._resampler = self._new_resampler()
+        except Exception:
+            # Construction failed: nobody else holds the container
+            # to close it (the player's _decoder stays None).
+            self._container.close()
+            raise
 
     def _new_resampler(self) -> av.AudioResampler:
         # The layout must match the sink's channel count exactly:
