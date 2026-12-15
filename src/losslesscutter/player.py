@@ -91,6 +91,11 @@ class PreviewPlayer:
 
     def _reset_display_state(self) -> None:
         self._sar = None
+        # The image cache is the decode-failure fallback; leaving
+        # it across open/close showed the previous file's frame
+        # when the new file's first frame failed to decode.
+        self._cache_index = -1
+        self._cache_image = None
         self._raw_index = -1
         self._raw_frame = None
         self._interlaced = None
