@@ -117,8 +117,13 @@ def smart_cut(media_container: MediaContainer, positive_segments: list[tuple[Fra
     if video_settings is None:
         video_settings = VideoSettings(VideoExportMode.SMARTCUT, VideoExportQuality.NORMAL)
 
+    if not positive_segments:
+        return ValueError("No segments to export.")
+
     adjusted_segment_times = make_adjusted_segment_times(positive_segments, media_container)
     cut_segments = make_cut_segments(media_container, adjusted_segment_times, video_settings.mode == VideoExportMode.KEYFRAMES)
+    if not cut_segments:
+        return ValueError("No segments to export.")
 
     if video_settings.mode == VideoExportMode.RECODE:
         for c in cut_segments:
@@ -148,7 +153,6 @@ def smart_cut(media_container: MediaContainer, positive_segments: list[tuple[Fra
             recode_segments = [c for c in cut_segments if c.require_recode]
             stats_out['segments_total'] = len(cut_segments)
             stats_out['segments_recoded'] = len(recode_segments)
-            stats_out['frames_recoded_approx'] = int(sum((c.end_time - c.start_time) * fps for c in recode_segments)) if fps else 0
             # Split of recoded frames: beginning of the output, end of the
             # output, and internal cut points in between. A segment that
             # spans the whole output (kept range inside a single GOP) goes
@@ -163,7 +167,10 @@ def smart_cut(media_container: MediaContainer, positive_segments: list[tuple[Fra
             last_end = cut_segments[-1].end_time if cut_segments else None
             start_frames = end_frames = middle_frames = whole_frames = 0
             for c in recode_segments:
-                n = int((c.end_time - c.start_time) * fps) if fps else 0
+                # round(), matching the GUI plan readout: int()
+                # truncation reported 10 frames here for a segment
+                # the plan called 11 (11 x 41.666 ms at 24 fps).
+                n = round((c.end_time - c.start_time) * fps) if fps else 0
                 at_start = first_start is not None and c.start_time == first_start
                 at_end = last_end is not None and c.end_time == last_end
                 if at_start and at_end:
@@ -178,7 +185,9 @@ def smart_cut(media_container: MediaContainer, positive_segments: list[tuple[Fra
             stats_out['frames_recoded_end'] = end_frames
             stats_out['frames_recoded_middle'] = middle_frames
             stats_out['frames_recoded_whole'] = whole_frames
-            stats_out['frames_kept_approx'] = int(sum((c.end_time - c.start_time) * fps for c in cut_segments)) if fps else 0
+            stats_out['frames_recoded_approx'] = (
+                start_frames + end_frames + middle_frames + whole_frames)
+            stats_out['frames_kept_approx'] = round(sum((c.end_time - c.start_time) * fps for c in cut_segments)) if fps else 0
             stats_out['frames_total'] = int(len(media_container.video_frame_times)) if media_container.video_stream is not None else 0
         except Exception:
             pass
@@ -226,7 +235,7 @@ def smart_cut(media_container: MediaContainer, positive_segments: list[tuple[Fra
             generators = []
             if media_container.video_stream is not None and include_video:
                 video_stream_setup = create_video_output_stream(media_container, output_av_container, video_settings)
-                generators.append(VideoCutter(media_container, video_stream_setup, output_av_container, video_settings, log_level))
+                generators.append(VideoCutter(media_container, video_stream_setup, output_av_container, video_settings, log_level, cancel_object=cancel_object))
 
             if external_generator_factories:
                 for factory in external_generator_factories:
@@ -245,28 +254,35 @@ def smart_cut(media_container: MediaContainer, positive_segments: list[tuple[Fra
             output_av_container.start_encoding()
             if progress is not None:
                 progress.emit(len(cut_segments))
-            for s in cut_segments[previously_done_segments:]:
-                if cancel_object is not None and cancel_object.cancelled:
-                    break
-                if s.start_time >= output_path_segment[1][1]: # Go to the next output file
-                    break
+            try:
+                for s in cut_segments[previously_done_segments:]:
+                    if cancel_object is not None and cancel_object.cancelled:
+                        break
+                    if s.start_time >= output_path_segment[1][1]: # Go to the next output file
+                        break
 
-                if progress is not None:
-                    progress.emit(previously_done_segments)
-                previously_done_segments += 1
-                assert s.start_time < s.end_time, f"Invalid segment: start_time {s.start_time} >= end_time {s.end_time}"
-                for g in generators:
-                    for packet in g.segment(s):
-                        if packet.dts is not None and packet.dts < -900_000:
-                            packet.dts = None
-                        if packet.dts is not None and packet.dts > 1_000_000_000_000:
-                            print(f"BAD DTS: seg {s.start_time:.3f}-{s.end_time:.3f} gop={s.gop_index} recode={s.require_recode} pts={packet.pts} dts={packet.dts}")
-                        output_av_container.mux(packet)
-            for g in generators:
-                for packet in g.finish():
-                    if packet.dts is not None and packet.dts > 1_000_000_000_000:
-                        print(f"BAD DTS in finish: pts={packet.pts} dts={packet.dts}", flush=True)
-                    output_av_container.mux(packet)
+                    if progress is not None:
+                        progress.emit(previously_done_segments)
+                    previously_done_segments += 1
+                    assert s.start_time < s.end_time, f"Invalid segment: start_time {s.start_time} >= end_time {s.end_time}"
+                    for g in generators:
+                        for packet in g.segment(s):
+                            if packet.dts is not None and packet.dts < -900_000:
+                                packet.dts = None
+                            if packet.dts is not None and packet.dts > 1_000_000_000_000:
+                                print(f"BAD DTS: seg {s.start_time:.3f}-{s.end_time:.3f} gop={s.gop_index} recode={s.require_recode} pts={packet.pts} dts={packet.dts}")
+                            output_av_container.mux(packet)
+                if not (cancel_object is not None and cancel_object.cancelled):
+                    for g in generators:
+                        for packet in g.finish():
+                            if packet.dts is not None and packet.dts > 1_000_000_000_000:
+                                print(f"BAD DTS in finish: pts={packet.pts} dts={packet.dts}", flush=True)
+                            output_av_container.mux(packet)
+            except InterruptedError:
+                # Cancelled mid-segment (the fetch/recode loops
+                # check the cancel object); fall through to the
+                # partial-file cleanup below.
+                pass
             if progress is not None:
                 progress.emit(previously_done_segments)
 

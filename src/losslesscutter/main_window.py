@@ -428,6 +428,10 @@ class MainWindow(QMainWindow):
         self._load_worker.finished.connect(self._load_thread.quit)
         self._load_worker.failed.connect(self._load_thread.quit)
         self._load_worker.cancelled.connect(self._load_thread.quit)
+        # Finished thread/worker pairs otherwise stay parented to
+        # the window for the whole session.
+        self._load_thread.finished.connect(self._load_worker.deleteLater)
+        self._load_thread.finished.connect(self._load_thread.deleteLater)
         self._load_thread.start()
 
     def _clear_wait_cursor(self) -> None:
@@ -588,9 +592,12 @@ class MainWindow(QMainWindow):
         self.preview.setPixmap(pix)
 
     def resizeEvent(self, event) -> None:
+        # No show_frame here: the preview label's event filter
+        # refits the stored image on resize. Re-showing the frame
+        # re-decoded on every resize event and, during interlaced
+        # playback, dropped the 2x picture back to the paused
+        # field view.
         super().resizeEvent(event)
-        if self.info is not None:
-            self.show_frame(self.current_frame)
 
     def _set_cut_text(self, text: str) -> None:
         # The plan/result line takes layout space only when it
@@ -941,7 +948,11 @@ class MainWindow(QMainWindow):
         if self._thread is not None and self._worker is not None:
             self._worker.cancel()
             self._thread.quit()
-            self._thread.wait(10000)
+            # No timeout: the export checks its cancel flag inside
+            # the fetch/recode loops, so this returns promptly; a
+            # capped wait that expires leaves a running thread to
+            # be destroyed with the window, which aborts.
+            self._thread.wait()
         self._shutdown_audio()
         # The load/export handlers clear their thread references when
         # the worker's finished signal lands, but the matching quit()
@@ -1163,7 +1174,8 @@ class MainWindow(QMainWindow):
         if not out_path:
             QMessageBox.information(self, "Save", "Choose an output file first.")
             return
-        if os.path.abspath(out_path) == os.path.abspath(self.info.path):
+        if os.path.normcase(os.path.abspath(out_path)) == \
+                os.path.normcase(os.path.abspath(self.info.path)):
             QMessageBox.critical(self, "Save", "Output cannot overwrite the input file.")
             return
         if os.path.exists(out_path):
@@ -1206,6 +1218,8 @@ class MainWindow(QMainWindow):
         self._worker.failed.connect(self._export_failed)
         self._worker.succeeded.connect(self._thread.quit)
         self._worker.failed.connect(self._thread.quit)
+        self._thread.finished.connect(self._worker.deleteLater)
+        self._thread.finished.connect(self._thread.deleteLater)
         self.progress.setValue(0)
         self.status_label.setText("Exporting...")
         self.save_btn.setEnabled(False)

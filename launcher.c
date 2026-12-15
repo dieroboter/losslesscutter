@@ -49,8 +49,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR lpCmd, int nShow) {
     if (slash) *slash = 0;
 
     wchar_t pythonw[MAX_PATH];
-    _snwprintf(pythonw, MAX_PATH, L"%s\\pythonw.exe", dir);
-    if (GetFileAttributesW(pythonw) == INVALID_FILE_ATTRIBUTES) {
+    /* _snwprintf does not guarantee null termination on truncation
+       (a portable folder near MAX_PATH), so terminate explicitly
+       and treat truncation as not-found. */
+    int written = _snwprintf(pythonw, MAX_PATH, L"%s\\pythonw.exe", dir);
+    pythonw[MAX_PATH - 1] = 0;
+    if (written < 0 || written >= MAX_PATH ||
+        GetFileAttributesW(pythonw) == INVALID_FILE_ATTRIBUTES) {
         MessageBoxW(NULL, L"pythonw.exe not found next to LosslessCutter.exe.\nKeep all files of the portable folder together.",
                     L"LosslessCutter", MB_OK | MB_ICONERROR);
         return 1;

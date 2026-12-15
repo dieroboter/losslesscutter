@@ -114,6 +114,11 @@ if (-not (Test-Path (Join-Path $dist "LosslessCutter.exe"))) {
     }
     Write-Host "Current src code swapped in."
 
+    # Docs likewise: the skeleton's README/LICENSE would otherwise
+    # go stale under the new version's name.
+    Copy-Item (Join-Path $root "README.md") (Join-Path $dist "README.md") -Force
+    Copy-Item (Join-Path $root "LICENSE") (Join-Path $dist "LICENSE") -Force
+
     # Prune the unused PySide6-Addons modules (same rules as
     # build_portable.py: only QtMultimedia and friends are kept).
     $sp = Join-Path $dist "Lib\site-packages"

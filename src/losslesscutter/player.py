@@ -241,11 +241,21 @@ class PreviewPlayer:
             assert self._decoder is not None
             overshot = False
             yielded = False
+            corrupt = 0
             while self._next_index <= index:
                 try:
                     frame = next(self._decoder)
                 except StopIteration:
                     break
+                except av.error.InvalidDataError:
+                    # One corrupt packet in a capture must not crash
+                    # stepping/playback; skip it and keep decoding
+                    # (bounded, so a thoroughly broken stream gives
+                    # up instead of spinning).
+                    corrupt += 1
+                    if corrupt > 100:
+                        break
+                    continue
                 yielded = True
                 frame_idx = self._pts_to_index.get(int(frame.pts), self._next_index) if frame.pts is not None else self._next_index
                 self._next_index = frame_idx + 1
@@ -276,7 +286,14 @@ class PreviewPlayer:
             # from a fresh seek rather than nothing.
             self._seek_to_keyframe(index)
             try:
-                found = next(self._decoder)
+                for _ in range(101):
+                    try:
+                        found = next(self._decoder)
+                        break
+                    except av.error.InvalidDataError:
+                        continue
+                else:
+                    return None
                 shown_idx = self._pts_to_index.get(int(found.pts), index) if found.pts is not None else index
                 self._next_index = shown_idx + 1
             except StopIteration:

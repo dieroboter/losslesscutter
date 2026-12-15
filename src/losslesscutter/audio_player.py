@@ -173,6 +173,7 @@ class AudioPlayer(QObject):
         self._bytes_per_sec = 0
         self._volume = 1.0
         self._muted = False
+        self._frame_bytes = OUT_CHANNELS * _BYTES_PER_SAMPLE
         self._play_id = 0
         self.active = False
 
@@ -210,7 +211,12 @@ class AudioPlayer(QObject):
             self._teardown()
             return
         self._sink = QAudioSink(device, fmt)
-        self._sink.setBufferSize(_BUFFER_BYTES)
+        # Whole PCM frames only: 32768 is not a multiple of a
+        # 5.1 frame (12 bytes), and a write split mid-frame can
+        # corrupt channel alignment on multichannel devices.
+        self._frame_bytes = fmt.channelCount() * _BYTES_PER_SAMPLE
+        self._sink.setBufferSize(
+            (_BUFFER_BYTES // self._frame_bytes) * self._frame_bytes)
         self._sink.setVolume(0.0 if self._muted else self._volume)
         self._io = self._sink.start()
         if self._io is None:
@@ -303,6 +309,7 @@ class AudioPlayer(QObject):
                         self._eof = True
                         break
                 free = self._sink.bytesFree()
+                free -= free % self._frame_bytes
                 if free <= 0:
                     break
                 n = self._io.write(self._pending[:free])
@@ -314,6 +321,16 @@ class AudioPlayer(QObject):
         except Exception as exc:
             self._teardown()
             self.failed.emit(self._play_id, f"Audio preview stopped: {exc}")
+            return
+        if self._eof and not self._pending and not self._wrote_any:
+            # No audio at this position (the track ended before the
+            # video did and playback started past it): _track_finished
+            # requires wrote_any, so without this the pump would emit
+            # the same position forever with the button stuck on
+            # Pause. Fail instead; the window falls back to silent
+            # timer-clocked playback for the remaining video.
+            self._teardown()
+            self.failed.emit(self._play_id, "No audio at this position.")
             return
         self.position_changed.emit(self._play_id, self._position())
         if self._track_finished():
@@ -328,6 +345,10 @@ class AudioPlayer(QObject):
         self.active = False
         if self._timer is not None:
             self._timer.stop()
+            # Parented to self, so dropping the Python reference
+            # alone leaves the C++ timer alive; one stopped timer
+            # accumulated per Play press.
+            self._timer.deleteLater()
             self._timer = None
         if self._sink is not None:
             try:

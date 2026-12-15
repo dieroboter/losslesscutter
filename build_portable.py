@@ -119,6 +119,7 @@ def main() -> int:
 
     # 6. Docs
     shutil.copy(ROOT / "README.md", DIST / "README.md")
+    shutil.copy(ROOT / "LICENSE", DIST / "LICENSE")
     print("assembled:", DIST)
     return 0
 

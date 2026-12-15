@@ -397,9 +397,15 @@ class VideoCutter:
         log_level: str | None,
         initial_position: Fraction = Fraction(0),
         initial_last_dts: int = -100_000_000,
+        cancel_object=None,
     ) -> None:
         self.media_container = media_container
         self.log_level = log_level
+        # Checked inside the fetch/recode loops so cancelling an
+        # export (or closing the window) stops promptly even in
+        # the middle of one long segment, instead of only between
+        # segments.
+        self.cancel_object = cancel_object
         self.encoder_inited = False
         self.video_settings = video_settings
 
@@ -765,7 +771,15 @@ class VideoCutter:
         if self.video_settings.quality == VideoExportQuality.SOURCE_MATCHED and self.video_settings.source_bitrate:
             # LosslessCutter: drive the recode at the measured source bitrate.
             enc_codec.bit_rate = self.video_settings.source_bitrate
-        elif muxing_codec.bit_rate is not None:
+        elif (muxing_codec.bit_rate is not None
+                and self.video_settings.quality
+                != VideoExportQuality.LOSSLESS):
+            # Not in LOSSLESS mode: a non-zero bit_rate alongside
+            # crf puts libvpx into constrained-quality mode, capping
+            # VP8 recodes at the source bitrate instead of encoding
+            # at crf quality (measured 20% smaller at crf 4 with a
+            # 200 kb/s cap). VP9 lossless / AV1 crf 0 ignore it, but
+            # there is no reason to pass it in CRF mode at all.
             enc_codec.bit_rate = muxing_codec.bit_rate
         if muxing_codec.bit_rate_tolerance is not None:
             enc_codec.bit_rate_tolerance = muxing_codec.bit_rate_tolerance
@@ -847,6 +861,7 @@ class VideoCutter:
             decoder_priming_dts = self.media_container.gop_start_times_dts[s.gop_index - 1]
 
         for frame in self.fetch_frame(s.gop_start_dts, s.gop_end_dts, s.end_time, decoder_priming_dts):
+            self._check_cancelled()
             assert frame.pts is not None, "Frame pts should not be None after decoding"
             in_tb = frame.time_base if frame.time_base is not None else self.in_time_base
             if frame.pts * in_tb < s.start_time:
@@ -898,7 +913,6 @@ class VideoCutter:
 
     def remux_segment(self, s: CutSegment) -> list[Packet]:
         result_packets = []
-        segment_start_pts = int(s.start_time / self.in_time_base)
 
         for packet in self.fetch_packet(s.gop_start_dts, s.gop_end_dts):
             # LosslessCutter: a GOP's decode range can contain packets whose
@@ -909,12 +923,20 @@ class VideoCutter:
                 pkt_time = packet.pts * self.in_time_base
                 if pkt_time < s.start_time or pkt_time >= s.end_time:
                     continue
-            # Apply timing adjustments
-            segment_start_offset = self.segment_start_in_output / self.out_time_base
+            # Exact Fraction math, rounded once into the output
+            # time base (same as recode_segment): truncating the
+            # segment start to whole input ticks first drifted
+            # timestamps by a tick on time bases that do not divide
+            # the frame duration evenly (24 fps in 1/1000 MKV).
             pts = packet.pts if packet.pts else 0
-            packet.pts = int((pts - segment_start_pts) * self.in_time_base / self.out_time_base + segment_start_offset)
+            packet.pts = round(
+                (pts * self.in_time_base - s.start_time
+                 + self.segment_start_in_output) / self.out_time_base)
             if packet.dts is not None:
-                packet.dts = int((packet.dts - segment_start_pts) * self.in_time_base / self.out_time_base + segment_start_offset)
+                packet.dts = round(
+                    (packet.dts * self.in_time_base - s.start_time
+                     + self.segment_start_in_output)
+                    / self.out_time_base)
 
             result_packets.extend(self.remux_bitstream_filter.filter(packet))
 
@@ -954,8 +976,6 @@ class VideoCutter:
         result_packets: list[Packet] = []
 
         # Same reference point as remux_segment
-        segment_start_pts = int(s.start_time / self.in_time_base)
-        segment_start_offset = self.segment_start_in_output / self.out_time_base
 
         # Get leading boundary
         leading_end_dts = self.media_container.gop_leading_end_dts[s.gop_index]
@@ -999,8 +1019,11 @@ class VideoCutter:
         # Encode leading frames with same timing formula as remux_segment
         for frame in leading_frames:
             assert frame.pts is not None
-            # Same formula as remux_segment
-            frame.pts = int((frame.pts - segment_start_pts) * self.in_time_base / self.out_time_base + segment_start_offset)
+            in_tb = (frame.time_base if frame.time_base is not None
+                     else self.in_time_base)
+            frame.pts = round(
+                (frame.pts * in_tb - s.start_time
+                 + self.segment_start_in_output) / self.out_time_base)
             frame.time_base = self.out_time_base
 
             if frame.pts <= self.enc_last_pts:
@@ -1025,9 +1048,14 @@ class VideoCutter:
 
         for packet in remux_packets:
             pts = packet.pts if packet.pts else 0
-            packet.pts = int((pts - segment_start_pts) * self.in_time_base / self.out_time_base + segment_start_offset)
+            packet.pts = round(
+                (pts * self.in_time_base - s.start_time
+                 + self.segment_start_in_output) / self.out_time_base)
             if packet.dts is not None:
-                packet.dts = int((packet.dts - segment_start_pts) * self.in_time_base / self.out_time_base + segment_start_offset)
+                packet.dts = round(
+                    (packet.dts * self.in_time_base - s.start_time
+                     + self.segment_start_in_output)
+                    / self.out_time_base)
             result_packets.extend(self.remux_bitstream_filter.filter(packet))
 
         result_packets.extend(self.remux_bitstream_filter.filter(None))
@@ -1072,7 +1100,27 @@ class VideoCutter:
             interpolation='BILINEAR'
         )
 
+    def _check_cancelled(self) -> None:
+        if self.cancel_object is not None and self.cancel_object.cancelled:
+            raise InterruptedError("export cancelled")
+
+    def _seek_back(self, target_dts: int) -> bool:
+        """Seek to well before target_dts and restart the demux
+        iterator. False when the seek was refused."""
+        t = int(target_dts - 30 / self.in_time_base)
+        try:
+            self.input_av_container.seek(max(0, t), stream=self.in_stream)
+        except Exception:
+            return False
+        # An existing demux iterator does not honor a seek done
+        # behind its back, so restart on a fresh one.
+        self.demux_saved_packet = None
+        self.demux_iter = self.input_av_container.demux(self.in_stream)
+        return True
+
     def fetch_packet(self, target_dts: int, end_dts: int) -> Generator[Packet, None, None]:
+        yielded = False
+        seeks = 0
         # First, check if we have a saved packet from previous call
         if self.demux_saved_packet is not None:
             saved_dts = self.demux_saved_packet.dts if self.demux_saved_packet.dts is not None else -100_000_000
@@ -1080,56 +1128,67 @@ class VideoCutter:
                 if saved_dts <= end_dts:
                     packet = self.demux_saved_packet
                     self.demux_saved_packet = None
+                    yielded = True
                     yield packet
+                elif seeks < 3 and self._seek_back(target_dts):
+                    # The demux is already past this segment (a
+                    # previous seek landed late, or the target moved
+                    # backward): returning here would silently drop
+                    # the whole segment. Seek back and retry.
+                    seeks += 1
                 else:
-                    # Saved packet is beyond our end range, don't yield it
                     return
             else:
                 # Saved packet is before our target, clear it
                 self.demux_saved_packet = None
 
-        seeks = 0
         while True:
             seeked = False
             for packet in self.demux_iter:
+                self._check_cancelled()
                 in_dts = packet.dts if packet.dts is not None else -100_000_000
 
                 # Skip packets before target_dts
                 if packet.pts is None or in_dts < target_dts:
                     diff = (target_dts - in_dts) * self.in_time_base
                     if in_dts > 0 and diff > 120 and seeks < 3:
-                        t = int(target_dts - 30 / self.in_time_base)
-                        try:
-                            self.input_av_container.seek(
-                                max(0, t), stream=self.in_stream)
-                        except Exception:
-                            # Seek refused: keep scanning sequentially;
-                            # the skip check above still lands on the
-                            # right packet, just slower.
+                        if not self._seek_back(target_dts):
+                            # Seek refused: keep scanning
+                            # sequentially; the skip check above
+                            # still lands on the right packet, just
+                            # slower.
                             seeks = 3
                             continue
                         seeks += 1
-                        # Clear saved packet after seek since iterator
-                        # position changed, and recreate the iterator:
-                        # an existing demux iterator does not honor a
-                        # seek done behind its back (fetch_frame notes
-                        # the same), so restart the loop on a fresh one.
-                        self.demux_saved_packet = None
-                        self.demux_iter = self.input_av_container.demux(
-                            self.in_stream)
                         seeked = True
                         break
                     continue
 
                 # Check if packet exceeds end_dts
                 if in_dts > end_dts:
+                    if not yielded and seeks < 3 \
+                            and self._seek_back(target_dts):
+                        # Already past the segment having yielded
+                        # nothing: a seek landed late (byte-estimated
+                        # on MPEG-PS/TS). Seek back and retry instead
+                        # of silently dropping the segment.
+                        seeks += 1
+                        seeked = True
+                        break
                     # Save this packet for next call and stop iteration
                     self.demux_saved_packet = packet
                     return
 
                 # Packet is in our target range, yield it
+                yielded = True
                 yield packet
             if not seeked:
+                if not yielded and seeks < 3 and self._seek_back(target_dts):
+                    # Demux exhausted having yielded nothing: the
+                    # iterator was already past the segment (late
+                    # seek). Retry from before the target.
+                    seeks += 1
+                    continue
                 return
 
     def fetch_frame(self, gop_start_dts: int, gop_end_dts: int, end_time: Fraction, decoder_priming_dts: int | None = None, collect_packets: list[Packet] | None = None) -> Generator[VideoFrame, None, None]:
@@ -1151,7 +1210,16 @@ class VideoCutter:
             try:
                 self.decoder.flush_buffers()
                 self.frame_buffer = []
-                self.input_av_container.seek(start_dts, stream=self.in_stream)
+                # Seek well before the priming point, clamped at 0:
+                # start_dts is a DTS (seek takes PTS-domain values,
+                # and DTS can be negative near the start), and
+                # byte-estimated seeks on MPEG-PS/TS can land late.
+                # Landing early is harmless - fetch_packet skips
+                # packets before start_dts - while landing past it
+                # loses priming frames or the whole segment.
+                margin = int(30 / self.in_time_base)
+                self.input_av_container.seek(
+                    max(0, start_dts - margin), stream=self.in_stream)
                 self.demux_saved_packet = None
               # Recreate demux iterator after an explicit seek to ensure position is honored
                 self.demux_iter = self.input_av_container.demux(self.in_stream)

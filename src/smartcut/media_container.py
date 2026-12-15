@@ -64,308 +64,326 @@ class MediaContainer:
     start_time: Fraction
 
     def __init__(self, path: str, progress_cb=None) -> None:
-        self.path = path
-        # Optional progress hook for the GUI's loading thread: called
-        # with a 0..1 fraction (or None when the position is unknown)
-        # before the packet scan and every 8192 packets during it.
-        # Returning False aborts the scan with InterruptedError - that
-        # is how the GUI cancels a load. None (the engine default)
-        # costs one comparison per packet.
-        self._progress_cb = progress_cb
-        self._packets_seen = 0
-        self._last_video_pts_time: Fraction | None = None
+        self.av_container = None
+        try:
+            self._init(path, progress_cb)
+        except BaseException:
+            # Cancelled load or demux error: do not leak the open
+            # container (on Windows that locks the input file
+            # until garbage collection).
+            if self.av_container is not None:
+                try:
+                    self.av_container.close()
+                except Exception:
+                    pass
+                self.av_container = None
+            raise
 
-        frame_pts = []
-        self.video_keyframe_indices = []
+    def _init(self, path: str, progress_cb=None) -> None:
+            self.path = path
+            # Optional progress hook for the GUI's loading thread: called
+            # with a 0..1 fraction (or None when the position is unknown)
+            # before the packet scan and every 8192 packets during it.
+            # Returning False aborts the scan with InterruptedError - that
+            # is how the GUI cancels a load. None (the engine default)
+            # costs one comparison per packet.
+            self._progress_cb = progress_cb
+            self._packets_seen = 0
+            self._last_video_pts_time: Fraction | None = None
 
-        self.av_container = av_container = av_open(path, 'r', metadata_errors='ignore')
+            frame_pts = []
+            self.video_keyframe_indices = []
 
-        self.chat_url = None
-        self.chat_history = None
-        self.chat_visualize = True
-        self.start_time = Fraction(av_container.start_time, AV_TIME_BASE) if av_container.start_time is not None else Fraction(0)
-        manual_duration_calc = av_container.duration is None
-        self.duration = Fraction(av_container.duration , AV_TIME_BASE) if av_container.duration is not None else Fraction(0)
+            self.av_container = av_container = av_open(path, 'r', metadata_errors='ignore')
 
-        is_h264 = False
-        is_h265 = False
+            self.chat_url = None
+            self.chat_history = None
+            self.chat_visualize = True
+            self.start_time = Fraction(av_container.start_time, AV_TIME_BASE) if av_container.start_time is not None else Fraction(0)
+            manual_duration_calc = av_container.duration is None
+            self.duration = Fraction(av_container.duration , AV_TIME_BASE) if av_container.duration is not None else Fraction(0)
 
-        streams: list[Stream]
+            is_h264 = False
+            is_h265 = False
 
-        if len(av_container.streams.video) == 0:
-            self.video_stream = None
-            streams = [*av_container.streams.audio]
-        else:
-            self.video_stream = av_container.streams.video[0]
-            self.video_stream.thread_type = "FRAME"
-            streams = [self.video_stream, *av_container.streams.audio]
+            streams: list[Stream]
 
-            if self.video_stream.codec_context.name == 'hevc':
-                is_h265 = True
-            if self.video_stream.codec_context.name == 'h264':
-                is_h264 = True
+            if len(av_container.streams.video) == 0:
+                self.video_stream = None
+                streams = [*av_container.streams.audio]
+            else:
+                self.video_stream = av_container.streams.video[0]
+                self.video_stream.thread_type = "FRAME"
+                streams = [self.video_stream, *av_container.streams.audio]
 
-        self.audio_tracks = []
-        stream_index_to_audio_track = {}
-        for i, audio_stream in enumerate(av_container.streams.audio):
-            if audio_stream.time_base is None:
-                continue
-            audio_stream.codec_context.thread_type = "FRAME"
-            track = AudioTrack(self, audio_stream, path, i)
-            self.audio_tracks.append(track)
-            stream_index_to_audio_track[audio_stream.index] = track
+                if self.video_stream.codec_context.name == 'hevc':
+                    is_h265 = True
+                if self.video_stream.codec_context.name == 'h264':
+                    is_h264 = True
 
-        self.subtitle_tracks = []
-        stream_index_to_subtitle_track = {}
-        for i, s in enumerate(av_container.streams.subtitles):
-            streams.append(s)
-            stream_index_to_subtitle_track[s.index] = i
-            self.subtitle_tracks.append([])
+            self.audio_tracks = []
+            stream_index_to_audio_track = {}
+            for i, audio_stream in enumerate(av_container.streams.audio):
+                if audio_stream.time_base is None:
+                    continue
+                audio_stream.codec_context.thread_type = "FRAME"
+                track = AudioTrack(self, audio_stream, path, i)
+                self.audio_tracks.append(track)
+                stream_index_to_audio_track[audio_stream.index] = track
 
-        first_keyframe = True  # Always allow the first keyframe regardless of NAL type
+            self.subtitle_tracks = []
+            stream_index_to_subtitle_track = {}
+            for i, s in enumerate(av_container.streams.subtitles):
+                streams.append(s)
+                stream_index_to_subtitle_track[s.index] = i
+                self.subtitle_tracks.append([])
 
-        # Track max packet end PTS per stream (integer domain) for manual duration calc
-        # Converting to Fraction once at end is much faster than per-packet Fraction math
-        max_end_pts_by_stream: dict[int, int] = {}
+            first_keyframe = True  # Always allow the first keyframe regardless of NAL type
 
-        self.gop_start_times_dts = []
-        self.gop_end_times_dts = []
-        self.gop_start_nal_types = []
-        self.gop_leading_end_dts = []
-        self.gop_has_rasl = []
-        self.gop_has_leading_pictures = []
-        last_seen_video_dts = None
-        # Track leading pictures in current CRA GOP
-        tracking_leading_in_cra = False
-        current_gop_has_leading = False
-        current_gop_has_rasl = False
-        # Head-of-file orphans: a stream cut from a longer recording
-        # (or encoded with an open first GOP) can start with a GOP
-        # whose leading pictures are presented before its keyframe
-        # but reference the previous GOP, which is not in the file.
-        # No decoder can produce them - players and ffmpeg all start
-        # at the keyframe - so counting them as frames would shift
-        # every frame number and time in the file by their count.
-        # They are left out of the frame grid below. HEVC differs:
-        # only its RASL leading pictures are dropped by decoders on
-        # random access; RADL pictures decode fine and stay.
-        is_mpeg = self.video_stream is not None and \
-            self.video_stream.codec_context.name in (
-                "mpeg1video", "mpeg2video", "mpeg4")
-        first_gop = True  # no second safe keyframe seen yet
-        first_keyframe_pts = None
+            # Track max packet end PTS per stream (integer domain) for manual duration calc
+            # Converting to Fraction once at end is much faster than per-packet Fraction math
+            max_end_pts_by_stream: dict[int, int] = {}
 
-        if self._progress_cb is not None \
-                and self._progress_cb(0.0) is False:
-            raise InterruptedError("media scan cancelled by caller")
-        for packet in av_container.demux(streams):
-            if self._progress_cb is not None:
-                self._packets_seen += 1
-                if self._packets_seen % 8192 == 0:
-                    frac = None
-                    if (self._last_video_pts_time is not None
-                            and self.duration > 0):
-                        frac = min(1.0, max(0.0, float(
-                            (self._last_video_pts_time - self.start_time)
-                            / self.duration)))
-                    if self._progress_cb(frac) is False:
-                        raise InterruptedError(
-                            "media scan cancelled by caller")
-            if packet.pts is None:
-                continue
+            self.gop_start_times_dts = []
+            self.gop_end_times_dts = []
+            self.gop_start_nal_types = []
+            self.gop_leading_end_dts = []
+            self.gop_has_rasl = []
+            self.gop_has_leading_pictures = []
+            last_seen_video_dts = None
+            # Track leading pictures in current CRA GOP
+            tracking_leading_in_cra = False
+            current_gop_has_leading = False
+            current_gop_has_rasl = False
+            # Head-of-file orphans: a stream cut from a longer recording
+            # (or encoded with an open first GOP) can start with a GOP
+            # whose leading pictures are presented before its keyframe
+            # but reference the previous GOP, which is not in the file.
+            # No decoder can produce them - players and ffmpeg all start
+            # at the keyframe - so counting them as frames would shift
+            # every frame number and time in the file by their count.
+            # They are left out of the frame grid below. HEVC differs:
+            # only its RASL leading pictures are dropped by decoders on
+            # random access; RADL pictures decode fine and stay.
+            is_mpeg = self.video_stream is not None and \
+                self.video_stream.codec_context.name in (
+                    "mpeg1video", "mpeg2video", "mpeg4")
+            first_gop = True  # no second safe keyframe seen yet
+            first_keyframe_pts = None
 
-            if manual_duration_calc and (packet.pts is not None and packet.duration is not None):
-                stream_idx = packet.stream_index
-                end_pts = packet.pts + packet.duration
-                if stream_idx not in max_end_pts_by_stream or end_pts > max_end_pts_by_stream[stream_idx]:
-                    max_end_pts_by_stream[stream_idx] = end_pts
-            if packet.stream.type == 'video' and self.video_stream:
+            if self._progress_cb is not None \
+                    and self._progress_cb(0.0) is False:
+                raise InterruptedError("media scan cancelled by caller")
+            for packet in av_container.demux(streams):
+                if self._progress_cb is not None:
+                    self._packets_seen += 1
+                    if self._packets_seen % 8192 == 0:
+                        frac = None
+                        if (self._last_video_pts_time is not None
+                                and self.duration > 0):
+                            frac = min(1.0, max(0.0, float(
+                                (self._last_video_pts_time - self.start_time)
+                                / self.duration)))
+                        if self._progress_cb(frac) is False:
+                            raise InterruptedError(
+                                "media scan cancelled by caller")
+                if packet.pts is None:
+                    continue
 
-                if packet.is_keyframe:
-                    nal_type = None
-                    if is_h265:
-                        nal_type = get_h265_nal_unit_type(bytes(packet))
-                    elif is_h264:
-                        nal_type = get_h264_nal_unit_type(bytes(packet))
+                if manual_duration_calc and (packet.pts is not None and packet.duration is not None):
+                    stream_idx = packet.stream_index
+                    end_pts = packet.pts + packet.duration
+                    if stream_idx not in max_end_pts_by_stream or end_pts > max_end_pts_by_stream[stream_idx]:
+                        max_end_pts_by_stream[stream_idx] = end_pts
+                if packet.stream.type == 'video' and self.video_stream:
 
-                    # Always allow the first keyframe regardless of NAL type (may be SEI, parameter sets, etc.)
-                    is_safe_keyframe = True
-                    if first_keyframe:
-                        first_keyframe = False  # Only apply to the very first keyframe
-                    # Use centralized helper functions for NAL type safety checks
-                    elif is_h265:
-                        is_safe_keyframe = is_safe_h265_keyframe_nal(nal_type)
-                    elif is_h264:
-                        is_safe_keyframe = is_safe_h264_keyframe_nal(nal_type)
-                    if is_safe_keyframe:
-                        # Finalize previous GOP's leading picture tracking
-                        if tracking_leading_in_cra:
-                            # Previous GOP was CRA but we never found non-leading picture
-                            # This means all frames after CRA were leading (unusual but possible)
-                            self.gop_leading_end_dts.append(None if not current_gop_has_leading else last_seen_video_dts)
-                            self.gop_has_rasl.append(current_gop_has_rasl)
+                    if packet.is_keyframe:
+                        nal_type = None
+                        if is_h265:
+                            nal_type = get_h265_nal_unit_type(bytes(packet))
+                        elif is_h264:
+                            nal_type = get_h264_nal_unit_type(bytes(packet))
 
-                        # A GOP end time may only be recorded for a GOP
-                        # whose start was recorded. Files that begin
-                        # mid-GOP (split VOBs, captures started
-                        # mid-stream) have packets before their first
-                        # keyframe; closing that partial GOP here -
-                        # when its keyframe arrives - would add an end
-                        # entry with no matching start and shift every
-                        # later start/end pairing by one GOP, leaving
-                        # each pair's end before its start and the
-                        # video cutter fetching empty windows.
-                        had_previous_gop = len(self.gop_start_times_dts) > 0
-                        self.video_keyframe_indices.append(len(frame_pts))
-                        if len(self.video_keyframe_indices) == 1:
-                            first_keyframe_pts = packet.pts
-                        elif len(self.video_keyframe_indices) == 2:
-                            first_gop = False
-                        dts = packet.dts if packet.dts is not None else -100_000_000
-                        self.gop_start_times_dts.append(dts)
-                        self.gop_start_nal_types.append(nal_type)
+                        # Always allow the first keyframe regardless of NAL type (may be SEI, parameter sets, etc.)
+                        is_safe_keyframe = True
+                        if first_keyframe:
+                            first_keyframe = False  # Only apply to the very first keyframe
+                        # Use centralized helper functions for NAL type safety checks
+                        elif is_h265:
+                            is_safe_keyframe = is_safe_h265_keyframe_nal(nal_type)
+                        elif is_h264:
+                            is_safe_keyframe = is_safe_h264_keyframe_nal(nal_type)
+                        if is_safe_keyframe:
+                            # Finalize previous GOP's leading picture tracking
+                            if tracking_leading_in_cra:
+                                # Previous GOP was CRA but we never found non-leading picture
+                                # This means all frames after CRA were leading (unusual but possible)
+                                self.gop_leading_end_dts.append(None if not current_gop_has_leading else last_seen_video_dts)
+                                self.gop_has_rasl.append(current_gop_has_rasl)
 
-                        if had_previous_gop and last_seen_video_dts is not None:
-                            self.gop_end_times_dts.append(last_seen_video_dts)
-
-                        # Start tracking leading pictures if this is a CRA GOP
-                        if is_h265 and nal_type == 21:  # CRA frame
-                            tracking_leading_in_cra = True
-                            current_gop_has_leading = False
-                            current_gop_has_rasl = False
-                        else:
-                            # Not a CRA, no leading pictures to track
-                            tracking_leading_in_cra = False
-                            current_gop_has_leading = False
-                            current_gop_has_rasl = False
-                            self.gop_leading_end_dts.append(None)
-                            self.gop_has_rasl.append(False)
-
-                elif tracking_leading_in_cra and is_h265:
-                    # Check if this non-keyframe packet is a leading picture
-                    packet_nal_type = get_h265_nal_unit_type(bytes(packet))
-                    if is_leading_picture_nal_type(packet_nal_type):
-                        current_gop_has_leading = True
-                        if is_rasl_nal_type(packet_nal_type):
-                            current_gop_has_rasl = True
-                    else:
-                        # Found first non-leading picture
-                        if current_gop_has_leading:
-                            # Record boundary only if there were actual leading pictures
+                            # A GOP end time may only be recorded for a GOP
+                            # whose start was recorded. Files that begin
+                            # mid-GOP (split VOBs, captures started
+                            # mid-stream) have packets before their first
+                            # keyframe; closing that partial GOP here -
+                            # when its keyframe arrives - would add an end
+                            # entry with no matching start and shift every
+                            # later start/end pairing by one GOP, leaving
+                            # each pair's end before its start and the
+                            # video cutter fetching empty windows.
+                            had_previous_gop = len(self.gop_start_times_dts) > 0
+                            self.video_keyframe_indices.append(len(frame_pts))
+                            if len(self.video_keyframe_indices) == 1:
+                                first_keyframe_pts = packet.pts
+                            elif len(self.video_keyframe_indices) == 2:
+                                first_gop = False
                             dts = packet.dts if packet.dts is not None else -100_000_000
-                            self.gop_leading_end_dts.append(dts)
+                            self.gop_start_times_dts.append(dts)
+                            self.gop_start_nal_types.append(nal_type)
+
+                            if had_previous_gop and last_seen_video_dts is not None:
+                                self.gop_end_times_dts.append(last_seen_video_dts)
+
+                            # Start tracking leading pictures if this is a CRA GOP
+                            if is_h265 and nal_type == 21:  # CRA frame
+                                tracking_leading_in_cra = True
+                                current_gop_has_leading = False
+                                current_gop_has_rasl = False
+                            else:
+                                # Not a CRA, no leading pictures to track
+                                tracking_leading_in_cra = False
+                                current_gop_has_leading = False
+                                current_gop_has_rasl = False
+                                self.gop_leading_end_dts.append(None)
+                                self.gop_has_rasl.append(False)
+
+                    elif tracking_leading_in_cra and is_h265:
+                        # Check if this non-keyframe packet is a leading picture
+                        packet_nal_type = get_h265_nal_unit_type(bytes(packet))
+                        if is_leading_picture_nal_type(packet_nal_type):
+                            current_gop_has_leading = True
+                            if is_rasl_nal_type(packet_nal_type):
+                                current_gop_has_rasl = True
                         else:
-                            # No leading pictures in this CRA GOP
-                            self.gop_leading_end_dts.append(None)
-                        self.gop_has_rasl.append(current_gop_has_rasl)
-                        tracking_leading_in_cra = False
+                            # Found first non-leading picture
+                            if current_gop_has_leading:
+                                # Record boundary only if there were actual leading pictures
+                                dts = packet.dts if packet.dts is not None else -100_000_000
+                                self.gop_leading_end_dts.append(dts)
+                            else:
+                                # No leading pictures in this CRA GOP
+                                self.gop_leading_end_dts.append(None)
+                            self.gop_has_rasl.append(current_gop_has_rasl)
+                            tracking_leading_in_cra = False
 
-                # Use PTS as fallback when DTS is None (common in exported segments)
-                last_seen_video_dts = packet.dts if packet.dts is not None else packet.pts
-                if self.video_stream.time_base is not None:
-                    self._last_video_pts_time = (
-                        Fraction(packet.pts) * self.video_stream.time_base)
-                orphan = False
-                if first_gop and first_keyframe_pts is not None \
-                        and not packet.is_keyframe \
-                        and packet.pts < first_keyframe_pts:
-                    if is_h265:
-                        orphan = is_rasl_nal_type(
-                            get_h265_nal_unit_type(bytes(packet)))
-                    elif is_h264 or is_mpeg:
-                        orphan = True
-                if not orphan:
-                    frame_pts.append(packet.pts)
-            elif packet.stream.type == 'audio':
-                # Streams with no time_base were skipped when the
-                # tracks were built but are still in the demux set;
-                # their packets have nowhere to go.
-                track = stream_index_to_audio_track.get(
-                    packet.stream_index)
-                if track is None:
-                    continue
-                track.last_packet = packet
+                    # Use PTS as fallback when DTS is None (common in exported segments)
+                    last_seen_video_dts = packet.dts if packet.dts is not None else packet.pts
+                    if self.video_stream.time_base is not None:
+                        self._last_video_pts_time = (
+                            Fraction(packet.pts) * self.video_stream.time_base)
+                    orphan = False
+                    if first_gop and first_keyframe_pts is not None \
+                            and not packet.is_keyframe \
+                            and packet.pts < first_keyframe_pts:
+                        if is_h265:
+                            orphan = is_rasl_nal_type(
+                                get_h265_nal_unit_type(bytes(packet)))
+                        elif is_h264 or is_mpeg:
+                            orphan = True
+                    if not orphan:
+                        frame_pts.append(packet.pts)
+                elif packet.stream.type == 'audio':
+                    # Streams with no time_base were skipped when the
+                    # tracks were built but are still in the demux set;
+                    # their packets have nowhere to go.
+                    track = stream_index_to_audio_track.get(
+                        packet.stream_index)
+                    if track is None:
+                        continue
+                    track.last_packet = packet
 
-                # NOTE: storing the audio packets like this keeps the whole compressed audio loaded in RAM
-                track.packets.append(packet)
-            elif packet.stream.type == 'subtitle':
-                self.subtitle_tracks[stream_index_to_subtitle_track[packet.stream_index]].append(packet)
+                    # NOTE: storing the audio packets like this keeps the whole compressed audio loaded in RAM
+                    track.packets.append(packet)
+                elif packet.stream.type == 'subtitle':
+                    self.subtitle_tracks[stream_index_to_subtitle_track[packet.stream_index]].append(packet)
 
-        # Finalize manual duration calculation - convert from PTS to Fraction once
-        if manual_duration_calc and max_end_pts_by_stream:
-            for stream_idx, max_pts in max_end_pts_by_stream.items():
-                stream = av_container.streams[stream_idx]
-                if stream.time_base is None:
-                    continue
-                # max_pts is absolute; duration is a length, so the
-                # container start offset comes off. Without this a
-                # stream whose PTS starts above 0 (broadcast TS/VOB
-                # with no header duration) inflates duration by the
-                # whole start offset.
-                stream_duration = Fraction(max_pts) * stream.time_base - self.start_time
-                if stream_duration > self.duration:
-                    self.duration = stream_duration
+            # Finalize manual duration calculation - convert from PTS to Fraction once
+            if manual_duration_calc and max_end_pts_by_stream:
+                for stream_idx, max_pts in max_end_pts_by_stream.items():
+                    stream = av_container.streams[stream_idx]
+                    if stream.time_base is None:
+                        continue
+                    # max_pts is absolute; duration is a length, so the
+                    # container start offset comes off. Without this a
+                    # stream whose PTS starts above 0 (broadcast TS/VOB
+                    # with no header duration) inflates duration by the
+                    # whole start offset.
+                    stream_duration = Fraction(max_pts) * stream.time_base - self.start_time
+                    if stream_duration > self.duration:
+                        self.duration = stream_duration
 
-        if self.video_stream is not None:
-            # Finalize last GOP's leading picture tracking if still active
-            if tracking_leading_in_cra:
-                self.gop_leading_end_dts.append(None if not current_gop_has_leading else last_seen_video_dts)
-                self.gop_has_rasl.append(current_gop_has_rasl)
-            # Ensure gop_end_times_dts has the same length as gop_start_times_dts.
-            # This is needed because make_cut_segments uses zip() which truncates to
-            # shortest length. When all packets have dts=None (can happen in short
-            # exported segments), last_seen_video_dts stays None, so we use the
-            # same sentinel value used for gop_start_times_dts when DTS is missing.
-            if len(self.gop_end_times_dts) < len(self.gop_start_times_dts):
-                fallback_dts = last_seen_video_dts if last_seen_video_dts is not None else -100_000_000
-                self.gop_end_times_dts.append(fallback_dts)
-            assert len(self.gop_start_times_dts) == len(self.gop_end_times_dts), \
-                f"GOP DTS array length mismatch: start={len(self.gop_start_times_dts)}, end={len(self.gop_end_times_dts)}"
-            frame_pts_sorted = np.sort(np.array(frame_pts))
-            self.video_frame_times_pts = frame_pts_sorted
+            if self.video_stream is not None:
+                # Finalize last GOP's leading picture tracking if still active
+                if tracking_leading_in_cra:
+                    self.gop_leading_end_dts.append(None if not current_gop_has_leading else last_seen_video_dts)
+                    self.gop_has_rasl.append(current_gop_has_rasl)
+                # Ensure gop_end_times_dts has the same length as gop_start_times_dts.
+                # This is needed because make_cut_segments uses zip() which truncates to
+                # shortest length. When all packets have dts=None (can happen in short
+                # exported segments), last_seen_video_dts stays None, so we use the
+                # same sentinel value used for gop_start_times_dts when DTS is missing.
+                if len(self.gop_end_times_dts) < len(self.gop_start_times_dts):
+                    fallback_dts = last_seen_video_dts if last_seen_video_dts is not None else -100_000_000
+                    self.gop_end_times_dts.append(fallback_dts)
+                assert len(self.gop_start_times_dts) == len(self.gop_end_times_dts), \
+                    f"GOP DTS array length mismatch: start={len(self.gop_start_times_dts)}, end={len(self.gop_end_times_dts)}"
+                frame_pts_sorted = np.sort(np.array(frame_pts))
+                self.video_frame_times_pts = frame_pts_sorted
 
-        # Collect PTS arrays for audio tracks
-        for t in self.audio_tracks:
-            frame_pts_array = np.array(list(map(lambda p: p.pts, t.packets)))
-            t.frame_times_pts = frame_pts_array
+            # Collect PTS arrays for audio tracks
+            for t in self.audio_tracks:
+                frame_pts_array = np.array(list(map(lambda p: p.pts, t.packets)))
+                t.frame_times_pts = frame_pts_array
 
-        # Parallelize Fraction array multiplication (expensive due to per-element Fraction creation)
-        from concurrent.futures import ThreadPoolExecutor
-        tasks: list[tuple[np.ndarray, Fraction]] = []
-        if self.video_stream is not None and self.video_stream.time_base is not None:
-            tasks.append((self.video_frame_times_pts, self.video_stream.time_base))
-        for t in self.audio_tracks:
-            if t.av_stream.time_base is not None:
-                tasks.append((t.frame_times_pts, t.av_stream.time_base))
-
-        if tasks:
-            with ThreadPoolExecutor() as executor:
-                results = list(executor.map(_multiply_array_by_fraction, tasks))
-
-            result_idx = 0
+            # Parallelize Fraction array multiplication (expensive due to per-element Fraction creation)
+            from concurrent.futures import ThreadPoolExecutor
+            tasks: list[tuple[np.ndarray, Fraction]] = []
             if self.video_stream is not None and self.video_stream.time_base is not None:
-                self.video_frame_times = results[result_idx]
-                self.gop_start_times_pts_s = list(self.video_frame_times[self.video_keyframe_indices])
-                # A GOP whose presentation span starts before its
-                # keyframe's own pts has leading pictures: frames
-                # presented before the keyframe but decoded after it,
-                # referencing the previous GOP (open GOPs - typical
-                # PAL DVD and broadcast material). The span start
-                # above is the first leading picture's time; compare
-                # it with the keyframe packets' own pts (frame_pts
-                # is in decode order, like the keyframe indices).
-                kf_pts_times = [Fraction(frame_pts[i]) * self.video_stream.time_base
-                                for i in self.video_keyframe_indices]
-                self.gop_has_leading_pictures = [
-                    k > s for k, s in zip(kf_pts_times, self.gop_start_times_pts_s)]
-                result_idx += 1
+                tasks.append((self.video_frame_times_pts, self.video_stream.time_base))
             for t in self.audio_tracks:
                 if t.av_stream.time_base is not None:
-                    t.frame_times = results[result_idx]
+                    tasks.append((t.frame_times_pts, t.av_stream.time_base))
+
+            if tasks:
+                with ThreadPoolExecutor() as executor:
+                    results = list(executor.map(_multiply_array_by_fraction, tasks))
+
+                result_idx = 0
+                if self.video_stream is not None and self.video_stream.time_base is not None:
+                    self.video_frame_times = results[result_idx]
+                    self.gop_start_times_pts_s = list(self.video_frame_times[self.video_keyframe_indices])
+                    # A GOP whose presentation span starts before its
+                    # keyframe's own pts has leading pictures: frames
+                    # presented before the keyframe but decoded after it,
+                    # referencing the previous GOP (open GOPs - typical
+                    # PAL DVD and broadcast material). The span start
+                    # above is the first leading picture's time; compare
+                    # it with the keyframe packets' own pts (frame_pts
+                    # is in decode order, like the keyframe indices).
+                    kf_pts_times = [Fraction(frame_pts[i]) * self.video_stream.time_base
+                                    for i in self.video_keyframe_indices]
+                    self.gop_has_leading_pictures = [
+                        k > s for k, s in zip(kf_pts_times, self.gop_start_times_pts_s)]
                     result_idx += 1
+                for t in self.audio_tracks:
+                    if t.av_stream.time_base is not None:
+                        t.frame_times = results[result_idx]
+                        result_idx += 1
 
     def close(self) -> None:
-        self.av_container.close()
+        if self.av_container is not None:
+            self.av_container.close()
+            self.av_container = None
 
     def get_next_frame_time(self, t: Fraction) -> Fraction:
         assert self.video_stream is not None

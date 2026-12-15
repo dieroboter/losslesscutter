@@ -22,15 +22,21 @@ def get_h265_nal_unit_type(packet_data: bytes) -> int | None:
     # Try MP4/ISOBMFF format first (4-byte length prefix)
     # Read the first NAL unit length (big-endian 4 bytes)
     nal_length = int.from_bytes(packet_data[:4], byteorder='big')
-    # A 4-byte Annex B start code reads as length 1 and is excluded by
-    # the > 4 check, but a 3-byte start code (00 00 01 XX) reads as
-    # 256 + XX, which passes it. A genuine MP4 packet can also start
-    # with those bytes (first NAL 256-511 bytes long), so the prefix
-    # alone cannot decide: when it appears, only trust the
-    # length-prefixed walk if it frames the packet exactly to the
-    # end; otherwise fall through to the Annex B scanner.
+    # A 4-byte Annex B start code (00 00 00 01) reads as length 1;
+    # check for it explicitly, because a genuine MP4 packet can also
+    # start with a 1-4 byte NAL (an AUD is 2-3 bytes) and rejecting
+    # those by length made every AUD-first packet unparseable. A
+    # 3-byte start code (00 00 01 XX) reads as 256 + XX, and a
+    # genuine MP4 packet can start with those bytes too (first NAL
+    # 256-511 bytes), so the prefix alone cannot decide there: when
+    # the packet might be Annex B, or the first NAL is short enough
+    # to be ambiguous, only trust the length-prefixed walk if it
+    # frames the packet exactly to the end; otherwise fall through
+    # to the Annex B scanner.
+    annexb4 = packet_data[:4] == b'\x00\x00\x00\x01'
     annexb3 = packet_data[:3] == b'\x00\x00\x01'
-    if nal_length > 4 and nal_length <= data_len - 4:
+    unambiguous = not annexb3 and nal_length > 4
+    if not annexb4 and 2 <= nal_length <= data_len - 4:
         # Found valid length-prefixed NAL units - scan all of them
         nal_types_found = []
         i = 0
@@ -43,11 +49,11 @@ def get_h265_nal_unit_type(packet_data: bytes) -> int | None:
                 nal_types_found.append(nal_type)
                 # Found safe keyframe - prioritize these (deferred
                 # when the packet might be Annex B; see above)
-                if nal_type in (16, 17, 18, 19, 20) and not annexb3:  # BLA or IDR frames
+                if nal_type in (16, 17, 18, 19, 20) and unambiguous:  # BLA or IDR frames
                     return nal_type
             i += 4 + nal_len
 
-        if nal_types_found and (not annexb3 or i == data_len):
+        if nal_types_found and (unambiguous or i == data_len):
             # Safe keyframes first, then CRA, then other picture
             # types (0-15), then metadata
             for nal_type in nal_types_found:
@@ -221,15 +227,21 @@ def get_h264_nal_unit_type(packet_data: bytes) -> int | None:
     # Try MP4/ISOBMFF format first (4-byte length prefix)
     # Read the first NAL unit length (big-endian 4 bytes)
     nal_length = int.from_bytes(packet_data[:4], byteorder='big')
-    # A 4-byte Annex B start code reads as length 1 and is excluded by
-    # the > 4 check, but a 3-byte start code (00 00 01 XX) reads as
-    # 256 + XX, which passes it. A genuine MP4 packet can also start
-    # with those bytes (first NAL 256-511 bytes long), so the prefix
-    # alone cannot decide: when it appears, only trust the
-    # length-prefixed walk if it frames the packet exactly to the
-    # end; otherwise fall through to the Annex B scanner.
+    # A 4-byte Annex B start code (00 00 00 01) reads as length 1;
+    # check for it explicitly, because a genuine MP4 packet can also
+    # start with a 1-4 byte NAL (an AUD is 2-3 bytes) and rejecting
+    # those by length made every AUD-first packet unparseable. A
+    # 3-byte start code (00 00 01 XX) reads as 256 + XX, and a
+    # genuine MP4 packet can start with those bytes too (first NAL
+    # 256-511 bytes), so the prefix alone cannot decide there: when
+    # the packet might be Annex B, or the first NAL is short enough
+    # to be ambiguous, only trust the length-prefixed walk if it
+    # frames the packet exactly to the end; otherwise fall through
+    # to the Annex B scanner.
+    annexb4 = packet_data[:4] == b'\x00\x00\x00\x01'
     annexb3 = packet_data[:3] == b'\x00\x00\x01'
-    if nal_length > 4 and nal_length <= data_len - 4:
+    unambiguous = not annexb3 and nal_length > 4
+    if not annexb4 and 1 <= nal_length <= data_len - 4:
         # Found valid length-prefixed NAL units - scan all of them
         nal_types_found = []
         i = 0
@@ -242,11 +254,11 @@ def get_h264_nal_unit_type(packet_data: bytes) -> int | None:
                 nal_types_found.append(nal_type)
                 # Found IDR frame - highest priority! (deferred when
                 # the packet might be Annex B; see above)
-                if nal_type == 5 and not annexb3:
+                if nal_type == 5 and unambiguous:
                     return 5
             i += 4 + nal_len
 
-        if nal_types_found and (not annexb3 or i == data_len):
+        if nal_types_found and (unambiguous or i == data_len):
             if 5 in nal_types_found:
                 return 5
             # No IDR found, prioritize picture types (1-4) over metadata types (6-9)
