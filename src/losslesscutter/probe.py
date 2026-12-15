@@ -104,6 +104,12 @@ def output_container_error(mc: MediaContainer, out_path: str) -> str | None:
                 out.add_stream_from_template(mc.video_stream)
             for track in mc.audio_tracks:
                 out.add_stream_from_template(track.av_stream)
+            # Subtitles are copied through too; without this check an
+            # incompatible subtitle codec (srt/ass/pgs into .mp4)
+            # passed pre-flight and failed mid-export instead of
+            # triggering the save-as-.mkv warning.
+            for sub_stream in mc.av_container.streams.subtitles:
+                out.add_stream_from_template(sub_stream)
         return None
     except Exception as exc:
         return str(exc)

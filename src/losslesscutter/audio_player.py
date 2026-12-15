@@ -151,9 +151,12 @@ class AudioPlayer(QObject):
     own QThread; the window drives it through the command signals it is
     connected to (play/stop/set_volume/set_muted are slots)."""
 
-    position_changed = Signal(float)   # relative seconds actually played
-    finished = Signal()                # track played out to its end
-    failed = Signal(str)               # playback impossible; stay silent
+    # Every signal carries the play_id of the run it belongs to, so
+    # the window can drop signals queued by a run that has already
+    # been stopped and replaced.
+    position_changed = Signal(int, float)  # play_id, seconds played
+    finished = Signal(int)                 # play_id; track played out
+    failed = Signal(int, str)              # play_id; stay silent
 
     def __init__(self) -> None:
         super().__init__()
@@ -170,19 +173,20 @@ class AudioPlayer(QObject):
         self._bytes_per_sec = 0
         self._volume = 1.0
         self._muted = False
+        self._play_id = 0
         self.active = False
 
     # ------------------------------------------------------------ commands
-    @Slot(str, float)
-    def play(self, path: str, start_time: float) -> None:
+    @Slot(int, str, float)
+    def play(self, play_id: int, path: str, start_time: float) -> None:
+        self._play_id = play_id
         self._teardown()
         if not QT_AUDIO_AVAILABLE:
-            self.failed.emit(
-                "Audio preview needs PySide6-Addons, which is not installed.")
+            self.failed.emit(self._play_id, "Audio preview needs PySide6-Addons, which is not installed.")
             return
         device = QMediaDevices.defaultAudioOutput()
         if device.isNull():
-            self.failed.emit("No audio output device found.")
+            self.failed.emit(self._play_id, "No audio output device found.")
             return
         fmt = QAudioFormat()
         fmt.setSampleRate(OUT_RATE)
@@ -194,14 +198,15 @@ class AudioPlayer(QObject):
             fmt.setChannelCount(pref.channelCount())
             fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
             if not device.isFormatSupported(fmt):
-                self.failed.emit("No usable audio output format found.")
+                self.failed.emit(self._play_id, "No usable audio output format found.")
                 return
         try:
             self._decoder = PcmDecoder(
                 path, rate=fmt.sampleRate(), channels=fmt.channelCount())
             self._chunks = self._decoder.read_chunks(start_time)
         except Exception as exc:
-            self.failed.emit(f"Audio preview unavailable: {exc}")
+            self.failed.emit(self._play_id,
+                             f"Audio preview unavailable: {exc}")
             self._teardown()
             return
         self._sink = QAudioSink(device, fmt)
@@ -209,7 +214,7 @@ class AudioPlayer(QObject):
         self._sink.setVolume(0.0 if self._muted else self._volume)
         self._io = self._sink.start()
         if self._io is None:
-            self.failed.emit("Could not open the audio output device.")
+            self.failed.emit(self._play_id, "Could not open the audio output device.")
             self._teardown()
             return
         self._base = start_time
@@ -271,7 +276,16 @@ class AudioPlayer(QObject):
             return True
         if self._bytes_per_sec > 0:
             total_us = self._written_bytes * 1_000_000 // self._bytes_per_sec
-            if self._sink.processedUSecs() >= total_us - _FINISH_EPSILON_US:
+            processed = self._sink.processedUSecs()
+            if total_us > _FINISH_EPSILON_US:
+                if processed >= total_us - _FINISH_EPSILON_US:
+                    return True
+            elif processed > 0 and processed >= total_us:
+                # Under an epsilon of audio in total (starting in
+                # the last 0.1 s): total - epsilon is <= 0, so the
+                # check above would fire at processed=0 on the
+                # first pump, before the tail plays. Require the
+                # sink to have actually processed it all.
                 return True
         return self._sink.bytesFree() >= self._sink.bufferSize()
 
@@ -299,16 +313,16 @@ class AudioPlayer(QObject):
                 self._pending = self._pending[n:]
         except Exception as exc:
             self._teardown()
-            self.failed.emit(f"Audio preview stopped: {exc}")
+            self.failed.emit(self._play_id, f"Audio preview stopped: {exc}")
             return
-        self.position_changed.emit(self._position())
+        self.position_changed.emit(self._play_id, self._position())
         if self._track_finished():
             self._teardown()
-            self.finished.emit()
+            self.finished.emit(self._play_id)
         elif (self._sink.error() != QAudio.Error.NoError
                 and self._sink.state() == QAudio.State.StoppedState):
             self._teardown()
-            self.failed.emit("Audio output error.")
+            self.failed.emit(self._play_id, "Audio output error.")
 
     def _teardown(self) -> None:
         self.active = False

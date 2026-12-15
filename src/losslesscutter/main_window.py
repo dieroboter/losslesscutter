@@ -54,8 +54,11 @@ def format_timecode(t: Fraction) -> str:
 
 
 class MainWindow(QMainWindow):
-    # Commands for the AudioPlayer on its own thread.
-    _audio_play_cmd = Signal(str, float)
+    # Commands for the AudioPlayer on its own thread. The play
+    # command carries a play_id that the player's signals echo
+    # back, so signals queued by a stopped run can be told apart
+    # from the current run's.
+    _audio_play_cmd = Signal(int, str, float)
     _audio_stop_cmd = Signal()
     _audio_volume_cmd = Signal(float)
     _audio_mute_cmd = Signal(bool)
@@ -94,6 +97,7 @@ class MainWindow(QMainWindow):
         self._audio_thread: QThread | None = None
         self._audio_setup_failed = False
         self._audio_note_shown = False
+        self._audio_play_id = 0   # bumped on every play and stop
         self._load_thread: QThread | None = None
         self._load_worker = None
         self._libs_loaded = False      # engine imports done (first file)
@@ -786,6 +790,12 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self._shutdown_audio)
+        # The mute/volume controls enable when a file loads, but
+        # the player only exists from the first Play: changes made
+        # before that were emitted to nothing. Sync the current
+        # control values into the new player.
+        self._audio_volume_cmd.emit(self.volume_slider.value() / 100.0)
+        self._audio_mute_cmd.emit(self.mute_btn.isChecked())
         return True
 
     def toggle_play(self) -> None:
@@ -807,7 +817,9 @@ class MainWindow(QMainWindow):
                 # show_frame via _on_audio_position. If it reports a
                 # failure, _on_audio_failed falls back to the timer.
                 self._audio_mode = True
+                self._audio_play_id += 1
                 self._audio_play_cmd.emit(
+                    self._audio_play_id,
                     self.info.path,
                     float(frame_time(self.mc, self.current_frame)))
             else:
@@ -825,6 +837,10 @@ class MainWindow(QMainWindow):
     def _stop_play(self) -> None:
         self._playing = False
         self._audio_mode = False
+        # Invalidate the stopped run's id: any of its signals still
+        # queued are dropped by the handlers instead of acting on
+        # a playback started after this stop.
+        self._audio_play_id += 1
         self._audio_stop_cmd.emit()
         self._play_timer.stop()
         self.play_btn.setText("Play")
@@ -862,7 +878,9 @@ class MainWindow(QMainWindow):
         return 1 if seconds >= mid else 0
 
     # ------------------------------------------------------------ audio in
-    def _on_audio_position(self, seconds: float) -> None:
+    def _on_audio_position(self, play_id: int, seconds: float) -> None:
+        if play_id != self._audio_play_id:
+            return  # queued by a run that has been stopped/replaced
         if not self._playing or not self._audio_mode or self.info is None:
             return
         if seconds >= float(self.info.duration):
@@ -879,12 +897,16 @@ class MainWindow(QMainWindow):
         elif idx != self.current_frame:
             self.show_frame(idx)
 
-    def _on_audio_finished(self) -> None:
+    def _on_audio_finished(self, play_id: int) -> None:
+        if play_id != self._audio_play_id:
+            return  # queued by a run that has been stopped/replaced
         if self._playing:
             self._stop_play()
             self._show_last_frame_if_near_end()
 
-    def _on_audio_failed(self, message: str) -> None:
+    def _on_audio_failed(self, play_id: int, message: str) -> None:
+        if play_id != self._audio_play_id:
+            return  # queued by a run that has been stopped/replaced
         if not self._playing or not self._audio_mode:
             return  # stale failure from a playback already stopped
         # No sound available: keep playing, silently, on the frame timer.
@@ -1040,6 +1062,12 @@ class MainWindow(QMainWindow):
             return
         if not self.selections:
             self._set_cut_text("")
+            if self._thread is None:
+                # Do not leave the previous plan summary sitting in
+                # the status bar after the last selection goes.
+                self.status_label.setText(
+                    "No selections. Mark a start and end, add "
+                    "selections, then Save.")
             return
         mode = self.mode_combo.currentData()
         cut_text = describe_cut(self.info.frame_count, self.selections, mode,

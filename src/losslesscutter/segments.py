@@ -66,6 +66,16 @@ def positive_segments(
     for a, b in keep:
         start = frame_time(mc, a)
         end = frame_end_time(mc, b)
+        if b == frame_count - 1:
+            # Keeping to the final frame is keeping to the end of
+            # the file. The extrapolated frame end can fall short
+            # of the container duration (audio padding past the
+            # last video frame, a long final frame), and a segment
+            # ending short of the duration makes the planner
+            # re-encode the whole last GOP for a cut that was
+            # never made. Extend to the duration so it snaps to
+            # the end-of-file sentinel downstream.
+            end = max(end, Fraction(mc.duration))
         if end > start:
             segments.append((start, end))
     return segments

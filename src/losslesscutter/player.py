@@ -109,7 +109,10 @@ class PreviewPlayer:
     def frame_count(self) -> int:
         return len(self._pts_to_index)
 
-    def _seek_to_keyframe(self, index: int, gops_back: int = 0) -> None:
+    def _seek_to_keyframe(self, index: int, gops_back: int = 0) -> bool:
+        """Seek so the decoder walk can reach `index`. Returns True
+        when it restarted decoding from frame 0 (no earlier landing
+        exists, so retrying further back cannot help)."""
         assert self._container is not None and self._mc is not None
         # video_keyframe_indices holds, per GOP, the presentation index
         # of the GOP's span-start frame (its first presented frame; for
@@ -121,7 +124,20 @@ class PreviewPlayer:
         # two late, which the retry in get_frame absorbs by aiming
         # further back (gops_back).
         keyframes = self._mc.video_keyframe_indices
+        if not keyframes:
+            # No keyframe packets at all: nothing to seek to, decode
+            # from the beginning (indexing keyframes[0] here used to
+            # raise IndexError on load).
+            self._restart_from_beginning()
+            return True
         pos = bisect_right(keyframes, index) - 1
+        if pos < 0:
+            # Target is before the first keyframe (file starts
+            # mid-GOP): seeking to that keyframe lands past the
+            # target and the retry loop just reopens the container.
+            # Decode from the beginning directly.
+            self._restart_from_beginning()
+            return True
         pos = max(0, pos - gops_back)
         if pos == 0 and gops_back > 0:
             # Retries have backed into the first GOP and seeking still
@@ -130,12 +146,13 @@ class PreviewPlayer:
             # very beginning instead - the walk to the target is short
             # here by construction.
             self._restart_from_beginning()
-            return
-        kf = keyframes[pos] if pos >= 0 else 0
+            return True
+        kf = keyframes[pos]
         target_pts = int(self._mc.video_frame_times_pts[kf])
         self._container.seek(target_pts, stream=self._stream, backward=True, any_frame=False)
         self._decoder = self._container.decode(self._stream)
         self._next_index = kf
+        return False
 
     def _restart_from_beginning(self) -> None:
         assert self._mc is not None
@@ -210,8 +227,16 @@ class PreviewPlayer:
                      or index - self._next_index > 300)
         found = None
         for attempt in range(4):
+            started_at_zero = False
             if need_seek:
-                self._seek_to_keyframe(index, gops_back=attempt)
+                # A walk that restarted at frame 0 cannot land
+                # earlier by retrying; further attempts would only
+                # reopen the container and decode the same span
+                # again. A seek to the first GOP does not count:
+                # it can still land late, and the retry's restart
+                # from the beginning is the recovery for that.
+                started_at_zero = self._seek_to_keyframe(
+                    index, gops_back=attempt)
                 need_seek = False
             assert self._decoder is not None
             overshot = False
@@ -237,7 +262,10 @@ class PreviewPlayer:
             if overshot or not yielded:
                 # Overshot the target, or the seek produced nothing at
                 # all (e.g. it landed past the last packet): retry
-                # aiming further back.
+                # aiming further back, unless the walk already
+                # started at the very beginning.
+                if started_at_zero:
+                    break
                 need_seek = True
                 continue
             break
@@ -378,7 +406,15 @@ class PreviewPlayer:
         if key in self._di_pending:
             return self._di_pending[key]
         if (self._di_graph is None or self._di_next is None
-                or key < self._di_next):
+                or key < self._di_next
+                or index - self._di_next[0] > 16):
+            # Behind the graph's position, or jumped far ahead of it
+            # (pause, seek, Play): restart the graph at the target
+            # instead of decoding every intermediate frame through
+            # bwdif on the GUI thread, which froze the window for as
+            # long as the skipped span took to decode. Sequential
+            # playback requests stay within a frame or two, so the
+            # gap threshold never fires mid-play.
             self._di_graph, self._di_in, self._di_sink = \
                 self._make_bwdif_graph()
             self._di_fed = index

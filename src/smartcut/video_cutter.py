@@ -631,13 +631,19 @@ class VideoCutter:
 
         # LosslessCutter: encoder flush packets can arrive with no duration.
         # Muxers then write a zero-duration sample and decoders skip the
-        # final frame of the file. Give such packets one frame interval.
-        if (packet.duration is None or packet.duration <= 0) \
-                and self.media_container.video_stream is not None:
-            rate = self.media_container.video_stream.average_rate \
-                or self.media_container.video_stream.guessed_rate
-            if rate:
-                packet.duration = max(1, int(round((Fraction(1, 1) / rate) / packet.time_base)))
+        # final frame of the file. Give such packets one frame interval:
+        # the duration observed on earlier packets when there is one
+        # (a stream's guessed_rate can be garbage - 1000 fps on a
+        # 28 fps MP4 - which would give a 1-tick duration), else the
+        # stream rate, before any valid duration has been seen.
+        if packet.duration is None or packet.duration <= 0:
+            if self.typical_frame_duration is not None:
+                packet.duration = self.typical_frame_duration
+            elif self.media_container.video_stream is not None:
+                rate = self.media_container.video_stream.average_rate \
+                    or self.media_container.video_stream.guessed_rate
+                if rate:
+                    packet.duration = max(1, int(round((Fraction(1, 1) / rate) / packet.time_base)))
 
         # Treat garbage DTS values as None (can occur during encoder flush due to PyAV
         # reading uninitialized memory when frame is None during flush)
@@ -669,12 +675,10 @@ class VideoCutter:
                 packet.dts = self.last_dts + 1
             self.last_dts = packet.dts
 
-        # Fix packet duration - needed by MP4 muxer to output valid frames
-        # Track typical duration from valid packets, use it when duration is missing/zero
+        # Track the typical duration from valid packets; the fill-in
+        # for missing durations happens at the top of this method.
         if packet.duration is not None and packet.duration > 0:
             self.typical_frame_duration = packet.duration
-        elif self.typical_frame_duration is not None:
-            packet.duration = self.typical_frame_duration
 
     def _probe_source_interlaced(self) -> bool:
         """Whether the source video is interlaced, from its first
@@ -870,11 +874,27 @@ class VideoCutter:
             result_packets.extend(self.enc_codec.encode(frame))
 
         if self.codec_name == 'mpeg2video':
-            for p in result_packets:
-                p.pts = p.pts * p.time_base / self.out_time_base
-                p.dts = p.dts * p.time_base / self.out_time_base
-                p.time_base = self.out_time_base
+            self._rescale_mpeg2_packets(result_packets)
         return result_packets
+
+    def _rescale_mpeg2_packets(self, packets: list[Packet]) -> None:
+        """MPEG-2 encoder packets carry the frame-rate time base
+        (1/25), not the output stream's (1/90000 in .mpg, 1/1000 in
+        .mkv). Rescale pts, dts and duration into the output time
+        base; duration used to be left at 1 tick of 1/25 relabeled
+        as output units, which also poisoned typical_frame_duration
+        with that 1."""
+        for p in packets:
+            if p.time_base is not None:
+                if p.pts is not None:
+                    p.pts = round(p.pts * p.time_base / self.out_time_base)
+                if p.dts is not None:
+                    p.dts = round(p.dts * p.time_base / self.out_time_base)
+                if p.duration is not None and p.duration > 0:
+                    p.duration = max(
+                        1, round(p.duration * p.time_base
+                                 / self.out_time_base))
+            p.time_base = self.out_time_base
 
     def remux_segment(self, s: CutSegment) -> list[Packet]:
         result_packets = []
@@ -1022,13 +1042,7 @@ class VideoCutter:
         result_packets = self.enc_codec.encode()
 
         if self.codec_name == 'mpeg2video':
-            for p in result_packets:
-                if p.time_base is not None:
-                    if p.pts is not None:
-                        p.pts = int(p.pts * p.time_base / self.out_time_base)
-                    if p.dts is not None:
-                        p.dts = int(p.dts * p.time_base / self.out_time_base)
-                p.time_base = self.out_time_base
+            self._rescale_mpeg2_packets(result_packets)
 
         self.enc_codec = None
         return result_packets

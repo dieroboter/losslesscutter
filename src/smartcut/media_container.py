@@ -277,7 +277,13 @@ class MediaContainer:
                 if not orphan:
                     frame_pts.append(packet.pts)
             elif packet.stream.type == 'audio':
-                track = stream_index_to_audio_track[packet.stream_index]
+                # Streams with no time_base were skipped when the
+                # tracks were built but are still in the demux set;
+                # their packets have nowhere to go.
+                track = stream_index_to_audio_track.get(
+                    packet.stream_index)
+                if track is None:
+                    continue
                 track.last_packet = packet
 
                 # NOTE: storing the audio packets like this keeps the whole compressed audio loaded in RAM

@@ -118,9 +118,9 @@ def main() -> None:
         # Position -> frame mapping (25 fps: frame 37 starts at 1.48 s).
         win._playing = True
         win._audio_mode = True
-        win._on_audio_position(1.5)
+        win._on_audio_position(win._audio_play_id, 1.5)
         assert win.current_frame == 37, win.current_frame
-        win._on_audio_position(0.0)
+        win._on_audio_position(win._audio_play_id, 0.0)
         assert win.current_frame == 0
         win._stop_play()
         print("gui audio position mapping OK")
