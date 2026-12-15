@@ -921,6 +921,17 @@ class MainWindow(QMainWindow):
             self._thread.quit()
             self._thread.wait(10000)
         self._shutdown_audio()
+        # The load/export handlers clear their thread references when
+        # the worker's finished signal lands, but the matching quit()
+        # is queued behind it and the thread can still be winding
+        # down when the window closes. A QThread child destroyed in
+        # that state aborts the process ("QThread: Destroyed while
+        # thread is still running" - the deinterlace test's flaky
+        # teardown crash), so sweep any child thread still running.
+        for thread in self.findChildren(QThread):
+            if thread.isRunning():
+                thread.quit()
+                thread.wait(10000)
         super().closeEvent(event)
 
     def _play_tick(self) -> None:
