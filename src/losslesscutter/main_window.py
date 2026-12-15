@@ -405,7 +405,9 @@ class MainWindow(QMainWindow):
                 f"Close it and open {os.path.basename(path)} instead?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No)
-            if answer != QMessageBox.StandardButton.Yes:
+            # The modal dialog runs a nested event loop; the
+            # window may have started closing underneath it.
+            if answer != QMessageBox.StandardButton.Yes or self._closing:
                 return
         self._stop_play()
         self._loading_name = os.path.basename(path)
@@ -679,14 +681,13 @@ class MainWindow(QMainWindow):
                 # >4300 digits pasted: int() hits Python's
                 # conversion limit.
                 picture_number = None
-        if (self.player.is_interlaced and picture_number is not None
-                and picture_number >= 0):
+        if self.player.is_interlaced and picture_number is not None:
             # On an interlaced file a bare number is a picture
             # (field) number, matching players that deinterlace,
             # e.g. MPC-HC: picture 1000 of a 25i file is its frame
             # 500, at 20 seconds, not 40.
             picture = picture_number
-            if picture > 2 * self.info.frame_count - 1:
+            if picture < 0 or picture > 2 * self.info.frame_count - 1:
                 self.status_label.setText(
                     f"There is no picture {picture} - this file's "
                     f"pictures run from 0 to "
@@ -1215,6 +1216,11 @@ class MainWindow(QMainWindow):
                 return
             adjusted = make_adjusted_segment_times(segments, self.mc)
             cut_segments = make_cut_segments(self.mc, adjusted, False)
+            if not cut_segments:
+                self.status_label.setText(
+                    "Nothing to keep: the selection falls before "
+                    "the first keyframe.")
+                return
             fps = self.info.fps
             # Planned segments' own boundaries, not the adjusted keep
             # times: a keep touching frame 0 / the last frame is
@@ -1308,6 +1314,17 @@ class MainWindow(QMainWindow):
         segments = positive_segments(self.mc, self.selections, mode)
         if not segments:
             QMessageBox.information(self, "Save", "Nothing to keep with the current selections and mode.")
+            return
+        from smartcut.smart_cut import (
+            make_adjusted_segment_times, make_cut_segments,
+        )
+        if not make_cut_segments(
+                self.mc, make_adjusted_segment_times(segments, self.mc),
+                False):
+            QMessageBox.information(
+                self, "Save",
+                "Nothing to keep: the selection falls before "
+                "the first keyframe.")
             return
         from .probe import output_container_error
         problem = output_container_error(self.mc, out_path)

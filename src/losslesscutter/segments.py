@@ -183,7 +183,10 @@ def parse_goto(text: str, fps: Fraction, frame_count: int) -> int | None:
     s = text.strip()
     if not s or frame_count <= 0:
         return None
-    if s.lstrip("+-").isdigit():
+    bare_number = (s.isascii() and s.isdigit()) or (
+        len(s) > 1 and s[0] in "+-"
+        and s[1:].isascii() and s[1:].isdigit())
+    if bare_number:
         try:
             frame = int(s)
         except ValueError:

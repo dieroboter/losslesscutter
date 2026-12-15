@@ -178,7 +178,7 @@ class SubtitleCutter:
         step = _clamp_step(self.out_stream, in_tb)
         for packet in out_packets:
             packet.stream = self.out_stream
-            packet.pts = round(packet.pts - segment_start_pts + self.segment_start_in_output / in_tb)
+            packet.pts = round((packet.pts * in_tb - cut_segment.start_time + self.segment_start_in_output) / in_tb)
 
             if packet.pts < self.prev_pts:
                 print("Correcting for too low pts in subtitle passthru. This should not happen.")

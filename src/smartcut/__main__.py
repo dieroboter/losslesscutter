@@ -248,18 +248,33 @@ time formats:
         raise ValueError("You must specify either --keep or --cut, not both.")
 
     source = MediaContainer(args.input)
+    try:
+        _run(args, source)
+    finally:
+        source.close()
 
+
+def _run(args, source) -> None:
     if args.keep:
         segments = parse_frame_segments(source, args.keep) if args.frames else parse_time_segments_with_duration(args.keep, source.duration)
     elif args.cut:
         cut_segments = parse_frame_segments(source, args.cut) if args.frames else parse_time_segments_with_duration(args.cut, source.duration)
-        segments = [(Fraction(0), source.duration)]
-        for c_start, c_end in cut_segments:
-            last_segment = segments.pop()
-            if c_start > last_segment[0]:
-                segments.append((last_segment[0], c_start))
-            if c_end < last_segment[1]:
-                segments.append((c_end, last_segment[1]))
+        # Sort and merge before inverting: unsorted or overlapping
+        # ranges otherwise produce incorrect keep intervals.
+        merged: list[tuple[Fraction, Fraction]] = []
+        for c_start, c_end in sorted(cut_segments):
+            if merged and c_start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], c_end))
+            else:
+                merged.append((c_start, c_end))
+        segments = []
+        pos = Fraction(0)
+        for c_start, c_end in merged:
+            if c_start > pos:
+                segments.append((pos, c_start))
+            pos = max(pos, c_end)
+        if pos < source.duration:
+            segments.append((pos, source.duration))
     else:
         raise ValueError("You must specify either --keep or --cut.")
 
