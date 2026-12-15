@@ -114,6 +114,9 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self.goto_edit.installEventFilter(self)
         self.out_edit.installEventFilter(self)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
         self._build_shortcuts()
         self._play_timer = QTimer(self)
         self._play_timer.setSingleShot(True)
@@ -470,7 +473,12 @@ class MainWindow(QMainWindow):
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         QMessageBox.critical(self, "Cannot open file", message)
-        self.status_label.setText("Ready")
+        if self.info is None:
+            self.status_label.setText("Ready")
+        else:
+            # Previous file is still loaded; restore its plan text
+            # instead of wiping the status to "Ready".
+            self._update_plan()
 
     def _on_loaded(self, info, mc) -> None:
         if self._closing:
@@ -659,12 +667,21 @@ class MainWindow(QMainWindow):
         bare_number = (s.isascii() and s.isdigit()) or (
             len(s) > 1 and s[0] in "+-"
             and s[1:].isascii() and s[1:].isdigit())
-        if self.player.is_interlaced and bare_number and int(s) >= 0:
+        picture_number = None
+        if bare_number:
+            try:
+                picture_number = int(s)
+            except ValueError:
+                # >4300 digits pasted: int() hits Python's
+                # conversion limit.
+                picture_number = None
+        if (self.player.is_interlaced and picture_number is not None
+                and picture_number >= 0):
             # On an interlaced file a bare number is a picture
             # (field) number, matching players that deinterlace,
             # e.g. MPC-HC: picture 1000 of a 25i file is its frame
             # 500, at 20 seconds, not 40.
-            picture = int(s)
+            picture = picture_number
             if picture > 2 * self.info.frame_count - 1:
                 self.status_label.setText(
                     f"There is no picture {picture} - this file's "
@@ -719,13 +736,30 @@ class MainWindow(QMainWindow):
             # here; refitting from the stored image is cheap and the
             # subsequent show_frame keeps everything in sync.
             self._fit_preview_pixmap()
+        # Transport shortcuts are ApplicationShortcuts; without
+        # accepting ShortcutOverride, Space/I/O/arrows are hijacked
+        # while typing in the text fields instead of entering text
+        # / moving the cursor. This filter is also installed on
+        # the application (see __init__), since the override event
+        # does not reliably reach a filter on the field itself.
+        if (event.type() == QEvent.Type.ShortcutOverride
+                and event.key() in (
+                    Qt.Key.Key_Space, Qt.Key.Key_I, Qt.Key.Key_O,
+                    Qt.Key.Key_Left, Qt.Key.Key_Right)
+                and QApplication.focusWidget() in (
+                    getattr(self, "goto_edit", None),
+                    getattr(self, "out_edit", None))):
+            event.accept()
+            return True
         if (obj in (getattr(self, "goto_edit", None),
                     getattr(self, "out_edit", None))
                 and event.type() == QEvent.Type.KeyPress
                 and event.key() == Qt.Key.Key_Escape):
             obj.clearFocus()
             return True
-        return super().eventFilter(obj, event)
+        # Not super().eventFilter: with this filter also installed
+        # on the application, that recurses.
+        return False
 
     # -------------------------------------------------------- update check
     def start_update_check(self) -> None:
@@ -943,9 +977,23 @@ class MainWindow(QMainWindow):
     def _on_audio_finished(self, play_id: int) -> None:
         if play_id != self._audio_play_id:
             return  # queued by a run that has been stopped/replaced
-        if self._playing:
-            self._stop_play()
-            self._show_last_frame_if_near_end()
+        if not self._playing:
+            return
+        # Audio track shorter than the video: keep playing the
+        # remaining frames silently on the timer clock, the same
+        # handoff as starting past the audio's end.
+        if self.info is not None and self.mc is not None:
+            pos = float(frame_time(self.mc, self.current_frame))
+            if float(self.info.duration) - pos > 0.15:
+                self._audio_mode = False
+                self._audio_play_id += 1
+                self._audio_stop_cmd.emit()
+                self._play_base_mono = time.monotonic()
+                self._play_base_media = pos
+                self._play_tick()
+                return
+        self._stop_play()
+        self._show_last_frame_if_near_end()
 
     def _on_audio_failed(self, play_id: int, message: str) -> None:
         if play_id != self._audio_play_id:
@@ -989,7 +1037,11 @@ class MainWindow(QMainWindow):
         if self._load_thread is not None and self._load_worker is not None:
             self._load_worker.cancel()
             self._load_thread.quit()
-            self._load_thread.wait(10000)
+            # No timeout, like the export thread: cancellation is
+            # honored in both the scan and the bitrate estimate,
+            # and a capped wait that expires leaves a running
+            # thread to be destroyed with the window.
+            self._load_thread.wait()
         if self._thread is not None and self._worker is not None:
             self._worker.cancel()
             self._thread.quit()

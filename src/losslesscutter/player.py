@@ -454,18 +454,23 @@ class PreviewPlayer:
                         self._di_flushed = True
                         self._drain_di()
                     break
-                if (raw.pts is not None
-                        and self._di_last_pts is not None
-                        and raw.pts <= self._di_last_pts):
-                    # Mid-GOP start: the fallback returns the same
-                    # first decodable frame for several indices.
-                    # Feed a clone with a stepped pts so bwdif does
-                    # not see duplicate timestamps.
-                    raw = raw.clone()
-                    raw.pts = self._di_last_pts + 1
-                if raw.pts is not None:
-                    self._di_last_pts = int(raw.pts)
-                self._di_in.push(raw)
+                # Mid-GOP start: the fallback returns the same
+                # first decodable frame for several indices.
+                # PyAV frames have no clone(); push() takes its own
+                # reference with the pts as set, so step the pts
+                # around the push and restore it, keeping the
+                # cached raw frame's original timestamp.
+                orig_pts = raw.pts
+                try:
+                    if (raw.pts is not None
+                            and self._di_last_pts is not None
+                            and raw.pts <= self._di_last_pts):
+                        raw.pts = self._di_last_pts + 1
+                    if raw.pts is not None:
+                        self._di_last_pts = int(raw.pts)
+                    self._di_in.push(raw)
+                finally:
+                    raw.pts = orig_pts
                 self._di_fed += 1
             elif not self._di_flushed:
                 self._di_in.push(None)

@@ -31,7 +31,7 @@ class MediaInfo:
         return Fraction(mc.video_frame_times[index]) - Fraction(mc.start_time)
 
 
-def estimate_video_bitrate(path: str) -> int | None:
+def estimate_video_bitrate(path: str, progress_cb=None) -> int | None:
     """Average video bitrate in bits/s: the stream's own value when the
     container stores one (MP4, MPEG-PS usually do); otherwise estimated
     from a sample of the first ~10 seconds of packets. MKV stores no
@@ -57,6 +57,9 @@ def estimate_video_bitrate(path: str) -> int | None:
                     first_pts = p.pts
                 total += p.size
                 count += 1
+                if (progress_cb is not None and count % 1024 == 0
+                        and progress_cb(None) is False):
+                    raise InterruptedError("load cancelled by caller")
                 end = p.pts + (p.duration or 0)
                 last_end = end if last_end is None else max(last_end, end)
                 span = float((last_end - first_pts) * vs.time_base)
@@ -66,6 +69,8 @@ def estimate_video_bitrate(path: str) -> int | None:
                 return None
             dur = float((last_end - first_pts) * vs.time_base)
             return int(total * 8 / dur) if dur > 0 else None
+    except InterruptedError:
+        raise
     except Exception:
         return None
 
@@ -106,17 +111,38 @@ def output_container_error(mc: MediaContainer, out_path: str) -> str | None:
     fd, tmp = tempfile.mkstemp(prefix="lc-probe-", suffix=suffix)
     os.close(fd)
     try:
+        # Mirror the engine's own stream setup, not a bare template
+        # copy: AV1 streams decode via libdav1d (decoder-only), so
+        # add_stream_from_template raised UnknownCodecError and
+        # every AV1 export was refused here, while the engine maps
+        # it to libaom-av1. Same for truncated avcC repair and
+        # MPEG-TS codec tags.
+        from smartcut.media_utils import (
+            VideoExportMode, VideoExportQuality,
+        )
+        from smartcut.track_cutters import (
+            create_audio_output_stream, create_subtitle_output_stream,
+        )
+        from smartcut.video_cutter import (
+            VideoSettings, _normalize_output_codec_tag,
+            create_video_output_stream,
+        )
         with av.open(tmp, "w") as out:
             if mc.video_stream is not None:
-                out.add_stream_from_template(mc.video_stream)
-            for track in mc.audio_tracks:
-                out.add_stream_from_template(track.av_stream)
+                setup = create_video_output_stream(
+                    mc, out, VideoSettings(
+                        VideoExportMode.SMARTCUT,
+                        VideoExportQuality.LOSSLESS))
+                _normalize_output_codec_tag(
+                    setup.out_stream, out, mc.video_stream)
+            for i in range(len(mc.audio_tracks)):
+                create_audio_output_stream(mc, out, i)
             # Subtitles are copied through too; without this check an
             # incompatible subtitle codec (srt/ass/pgs into .mp4)
             # passed pre-flight and failed mid-export instead of
             # triggering the save-as-.mkv warning.
-            for sub_stream in mc.av_container.streams.subtitles:
-                out.add_stream_from_template(sub_stream)
+            for i in range(len(mc.subtitle_tracks)):
+                create_subtitle_output_stream(mc, out, i)
         return None
     except Exception as exc:
         return str(exc)
@@ -125,6 +151,14 @@ def output_container_error(mc: MediaContainer, out_path: str) -> str | None:
             os.unlink(tmp)
         except OSError:
             pass
+
+
+def _estimate_or_close(mc, path, progress_cb):
+    try:
+        return estimate_video_bitrate(path, progress_cb)
+    except InterruptedError:
+        mc.close()
+        raise
 
 
 def probe_media(path: str, progress_cb=None) -> tuple[MediaInfo, MediaContainer]:
@@ -151,7 +185,7 @@ def probe_media(path: str, progress_cb=None) -> tuple[MediaInfo, MediaContainer]
         frame_count=frame_count,
         duration=duration,
         keyframe_indices=list(mc.video_keyframe_indices),
-        video_bitrate=estimate_video_bitrate(path),
+        video_bitrate=_estimate_or_close(mc, path, progress_cb),
         has_audio=len(mc.audio_tracks) > 0,
     )
     return info, mc

@@ -263,6 +263,10 @@ def main():
         "stale position moved the preview"
     win._on_audio_failed(4, "stale")
     assert win._audio_mode, "stale failed dropped audio mode"
+    # At the last frame, a current finished stops playback (with
+    # video remaining it hands off to silent timer playback
+    # instead - audit round 6).
+    win.current_frame = win.info.frame_count - 1
     win._on_audio_finished(5)
     assert not win._playing, "current finished did not stop playback"
     print("5. play_id stale-signal guard OK")

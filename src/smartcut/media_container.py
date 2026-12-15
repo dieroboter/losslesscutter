@@ -238,7 +238,7 @@ class MediaContainer:
                                 first_keyframe_pts = packet.pts
                             elif len(self.video_keyframe_indices) == 2:
                                 first_gop = False
-                            dts = packet.dts if packet.dts is not None else -100_000_000
+                            dts = packet.dts if packet.dts is not None else packet.pts
                             self.gop_start_times_dts.append(dts)
                             self.gop_start_nal_types.append(nal_type)
 
@@ -277,7 +277,7 @@ class MediaContainer:
                             # Found first non-leading picture
                             if current_gop_has_leading:
                                 # Record boundary only if there were actual leading pictures
-                                dts = packet.dts if packet.dts is not None else -100_000_000
+                                dts = packet.dts if packet.dts is not None else packet.pts
                                 self.gop_leading_end_dts.append(dts)
                             else:
                                 # No leading pictures in this CRA GOP

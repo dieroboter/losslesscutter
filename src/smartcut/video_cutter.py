@@ -312,9 +312,27 @@ def _split_h264_avcc(data: bytes) -> list[bytes]:
     return nals
 
 
+def _split_h264_avcc_exact(data: bytes) -> list[bytes]:
+    """AVCC split only when the length walk frames the packet
+    exactly; [] otherwise. An Annex B packet starting 00 00 00 01
+    otherwise parses as a 1-byte NAL and shadows the Annex B
+    fallback."""
+    nals: list[bytes] = []
+    pos = 0
+    while pos + 4 <= len(data):
+        n = int.from_bytes(data[pos:pos + 4], "big")
+        if n <= 0 or pos + 4 + n > len(data):
+            return []
+        nals.append(data[pos + 4:pos + 4 + n])
+        pos += 4 + n
+    return nals if pos == len(data) else []
+
+
 def _build_h264_avcc(sps_list: list[bytes], pps_list: list[bytes]) -> bytes:
     """Build avcC extradata from SPS/PPS NAL payloads (4-byte NAL lengths)."""
     sps0 = sps_list[0]
+    if len(sps0) < 4:
+        return b""
     out = bytes([
         1,              # configurationVersion
         sps0[1],        # AVCProfileIndication
@@ -347,7 +365,10 @@ def _first_keyframe_param_sets(path: str) -> tuple[list[bytes], list[bytes]]:
                 if not packet.is_keyframe:
                     continue
                 data = bytes(packet)
-                nals = _split_h264_avcc(data)
+                nals: list[bytes] = []
+                if not data.startswith((b"\x00\x00\x00\x01",
+                                        b"\x00\x00\x01")):
+                    nals = _split_h264_avcc_exact(data)
                 if not nals:
                     nals = _split_h264_annexb(data)
                 sps = [n for n in nals if n and (n[0] & 0x1F) == 7]
@@ -384,7 +405,10 @@ def _repair_h264_extradata(out_stream, media_container,
         out_ctx.extradata = b"".join(
             b"\x00\x00\x00\x01" + n for n in sps + pps)
     else:
-        out_ctx.extradata = _build_h264_avcc(sps, pps)
+        built = _build_h264_avcc(sps, pps)
+        if not built:
+            return False
+        out_ctx.extradata = built
     return True
 
 
@@ -715,28 +739,22 @@ class VideoCutter:
         if packet.dts is not None and (packet.dts < -900_000 or packet.dts > 1_000_000_000_000):
             packet.dts = None
 
+        # Advance by at least one tick of the muxer's time base,
+        # which start_encoding may have coarsened (MP4/TS into
+        # AVI/MKV): +1 in the cached finer base can round to the
+        # same muxer tick and strict muxers reject the
+        # non-monotonic DTS.
+        step = 1
+        out_tb = (self.out_stream.time_base
+                  if self.out_stream is not None else None)
+        if out_tb is not None and self.out_time_base:
+            ratio = out_tb / self.out_time_base
+            step = max(1, -(-ratio.numerator // ratio.denominator))
+
         if packet.dts is not None:
             if packet.dts <= self.last_dts:
-                # Advance by at least one tick of the muxer's time
-                # base, which start_encoding may have coarsened
-                # (MP4/TS into AVI/MKV): +1 in the cached finer
-                # base can round to the same muxer tick and strict
-                # muxers reject the non-monotonic DTS.
-                step = 1
-                out_tb = (self.out_stream.time_base
-                          if self.out_stream is not None else None)
-                if out_tb is not None and self.out_time_base:
-                    ratio = out_tb / self.out_time_base
-                    step = max(1, -(-ratio.numerator // ratio.denominator))
                 packet.dts = self.last_dts + step
-            # Ensure PTS >= DTS (required by all container formats)
-            # This check is separate from the monotonicity check above because
-            # remux_segment may produce packets with DTS > PTS when adjusting
-            # for B-frame delays after an encoded segment.
-            if packet.pts is not None and packet.pts < packet.dts:
-                packet.pts = packet.dts
-            self.last_dts = packet.dts
-        if packet.dts is None:
+        else:
             # When DTS is None, use PTS as fallback (common for keyframes without B-frame reordering)
             # Ensure we don't use the sentinel value to avoid extremely negative DTS
             pts_value = packet.pts if packet.pts is not None else 0
@@ -745,9 +763,14 @@ class VideoCutter:
                 packet.dts = pts_value
             else:
                 # Subsequent packets, ensure monotonic increase
-                # Don't jump DTS up to match PTS - just increment minimally to preserve PTS >= DTS
-                packet.dts = self.last_dts + 1
-            self.last_dts = packet.dts
+                packet.dts = self.last_dts + step
+        # Ensure PTS >= DTS (required by all container formats).
+        # Separate from the monotonicity check above because
+        # remux_segment may produce packets with DTS > PTS when
+        # adjusting for B-frame delays after an encoded segment.
+        if packet.pts is not None and packet.pts < packet.dts:
+            packet.pts = packet.dts
+        self.last_dts = packet.dts
 
         # Track the typical duration from valid packets; the fill-in
         # for missing durations happens at the top of this method.
@@ -845,7 +868,16 @@ class VideoCutter:
 
         if muxing_codec.sample_aspect_ratio is not None:
             enc_codec.sample_aspect_ratio = muxing_codec.sample_aspect_ratio
-        if self.codec_name == 'mpeg2video':
+        # MPEG-2 always encodes at the frame-rate time base.
+        # MPEG-4 Visual caps vop_time_increment_resolution
+        # (time_base.den) at 16 bits, so a 1/90000 output base
+        # fails avcodec_open2 there too; use the frame-rate base
+        # and rescale packets back (see _rescale_mpeg2_packets).
+        self._enc_frame_rate_tb = (
+            self.codec_name == 'mpeg2video'
+            or (self.codec_name == 'mpeg4'
+                and self.out_time_base.denominator > 65535))
+        if self._enc_frame_rate_tb:
             enc_codec.time_base = Fraction(1, rate) if rate else Fraction(1, 25)
         else:
             enc_codec.time_base = self.out_time_base
@@ -962,7 +994,9 @@ class VideoCutter:
             if frame.pts * in_tb >= s.end_time:
                 break
 
-            out_tb = self.out_time_base if self.codec_name != 'mpeg2video' else self.enc_codec.time_base
+            out_tb = (self.enc_codec.time_base
+                      if getattr(self, '_enc_frame_rate_tb', False)
+                      else self.out_time_base)
 
             # Exact Fraction math, rounded once. Three separate int()
             # truncations (subtract, rescale, offset) each dropped up
@@ -981,7 +1015,7 @@ class VideoCutter:
             frame = self._scale_frame_if_needed(frame)
             result_packets.extend(self.enc_codec.encode(frame))
 
-        if self.codec_name == 'mpeg2video':
+        if getattr(self, '_enc_frame_rate_tb', False):
             self._rescale_mpeg2_packets(result_packets)
         return result_packets
 
@@ -1166,7 +1200,7 @@ class VideoCutter:
 
         result_packets = self.enc_codec.encode()
 
-        if self.codec_name == 'mpeg2video':
+        if getattr(self, '_enc_frame_rate_tb', False):
             self._rescale_mpeg2_packets(result_packets)
 
         self.enc_codec = None
@@ -1225,7 +1259,11 @@ class VideoCutter:
         seeks = 0
         # First, check if we have a saved packet from previous call
         if self.demux_saved_packet is not None:
-            saved_dts = self.demux_saved_packet.dts if self.demux_saved_packet.dts is not None else -100_000_000
+            saved_dts = (self.demux_saved_packet.dts
+                         if self.demux_saved_packet.dts is not None
+                         else (self.demux_saved_packet.pts
+                               if self.demux_saved_packet.pts is not None
+                               else -100_000_000))
             if saved_dts >= target_dts:
                 if saved_dts <= end_dts:
                     packet = self.demux_saved_packet
@@ -1248,7 +1286,9 @@ class VideoCutter:
             seeked = False
             for packet in self.demux_iter:
                 self._check_cancelled()
-                in_dts = packet.dts if packet.dts is not None else -100_000_000
+                in_dts = (packet.dts if packet.dts is not None
+                          else (packet.pts if packet.pts is not None
+                                else -100_000_000))
 
                 # Skip packets before target_dts
                 if packet.pts is None or in_dts < target_dts:
