@@ -12,11 +12,19 @@ def main() -> int:
     window = MainWindow()
     app.setWindowIcon(window.windowIcon())
     # Default launch size is 1920x1080 (not maximized), centered on
-    # the screen and clamped to it on smaller displays.
-    window.resize(1920, 1080)
-    area = app.primaryScreen().availableGeometry()
-    window.move(max(area.left(), area.left() + (area.width() - 1920) // 2),
-                max(area.top(), area.top() + (area.height() - 1080) // 2))
+    # the screen and clamped to it on smaller displays. At 150%
+    # scaling a 1920x1080 panel is only 1280x720 logical, so the
+    # unclamped restore size would overshoot the screen.
+    screen = app.primaryScreen()
+    if screen is not None:
+        area = screen.availableGeometry()
+        w = min(1920, area.width())
+        h = min(1080, area.height())
+        window.resize(w, h)
+        window.move(max(area.left(), area.left() + (area.width() - w) // 2),
+                    max(area.top(), area.top() + (area.height() - h) // 2))
+    else:
+        window.resize(1920, 1080)
     # Launch filling the screen WITH the title bar and window
     # controls (maximized); the 1920x1080 size above is the geometry
     # it restores to. F11 still toggles borderless fullscreen.

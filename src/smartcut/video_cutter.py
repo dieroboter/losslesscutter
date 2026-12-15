@@ -106,6 +106,25 @@ class VideoSettings:
     source_bitrate: int | None = None     # Measured source video bitrate (bits/s); used by SOURCE_MATCHED quality
 
 
+def _validated_rate(media_container: MediaContainer,
+                    in_stream) -> Fraction | None:
+    """Declared frame rate, sanity-checked against frame count
+    over duration. guessed_rate can be 0/None or the stream time
+    base in disguise ("1000 fps"); add_stream fails or configures
+    nonsense on those."""
+    rate = in_stream.average_rate or in_stream.guessed_rate
+    try:
+        n_frames = len(media_container.video_frame_times)
+        duration = Fraction(media_container.duration)
+        if n_frames > 0 and duration > 0:
+            actual = Fraction(n_frames, 1) / duration
+            if not rate or not (Fraction(1, 2) <= rate / actual <= 2):
+                return actual
+    except Exception:
+        pass
+    return rate if rate and rate > 0 else None
+
+
 @dataclass
 class VideoStreamSetup:
     """Result of creating a video output stream, used to initialize VideoCutter."""
@@ -132,7 +151,7 @@ def create_video_output_stream(
         # Full recode mode with explicit codec
         out_stream = cast(VideoStream, output_av_container.add_stream(
             video_settings.codec_override,
-            rate=in_stream.guessed_rate,
+            rate=_validated_rate(media_container, in_stream),
             options={'x265-params': 'log_level=error'}
         ))
         out_stream.width = in_stream.width
@@ -157,7 +176,7 @@ def create_video_output_stream(
             # Need to create stream with mapped codec name
             out_stream = cast(VideoStream, output_av_container.add_stream(
                 mapped_codec_name,
-                rate=in_stream.guessed_rate
+                rate=_validated_rate(media_container, in_stream)
             ))
             out_stream.width = in_stream.width
             out_stream.height = in_stream.height
@@ -528,6 +547,20 @@ class VideoCutter:
                 profile = None
             else:
                 profile = profile.lower().replace(':', '').replace(' ', '')
+            if self.codec_name == 'h264':
+                # libx264 accepts only these names; FFmpeg profile
+                # strings like "Constrained High" / "Progressive
+                # High" / "High 10 Intra" normalize to names it
+                # rejects at avcodec_open2.
+                profile = {
+                    'constrainedhigh': 'high',
+                    'progressivehigh': 'high',
+                    'high10intra': 'high10',
+                    'high422intra': 'high422',
+                }.get(profile, profile)
+                if profile not in ('baseline', 'main', 'high',
+                                   'high10', 'high422', 'high444'):
+                    profile = None
 
         source_matched = self.video_settings.quality == VideoExportQuality.SOURCE_MATCHED
 
@@ -684,7 +717,18 @@ class VideoCutter:
 
         if packet.dts is not None:
             if packet.dts <= self.last_dts:
-                packet.dts = self.last_dts + 1
+                # Advance by at least one tick of the muxer's time
+                # base, which start_encoding may have coarsened
+                # (MP4/TS into AVI/MKV): +1 in the cached finer
+                # base can round to the same muxer tick and strict
+                # muxers reject the non-monotonic DTS.
+                step = 1
+                out_tb = (self.out_stream.time_base
+                          if self.out_stream is not None else None)
+                if out_tb is not None and self.out_time_base:
+                    ratio = out_tb / self.out_time_base
+                    step = max(1, -(-ratio.numerator // ratio.denominator))
+                packet.dts = self.last_dts + step
             # Ensure PTS >= DTS (required by all container formats)
             # This check is separate from the monotonicity check above because
             # remux_segment may produce packets with DTS > PTS when adjusting
@@ -823,7 +867,10 @@ class VideoCutter:
             enc_codec.bit_rate_tolerance = muxing_codec.bit_rate_tolerance
         enc_codec.codec_tag = muxing_codec.codec_tag
         enc_codec.thread_type = "FRAME"
-        if self.codec_name in ('mpeg2video', 'mpeg4') \
+        # libx264 reads the same flag (b_interlaced); Baseline
+        # profile has no interlacing in the H.264 spec.
+        if self.codec_name in ('mpeg2video', 'mpeg4', 'h264') \
+                and self.encoding_options.get('profile') != 'baseline' \
                 and self._probe_source_interlaced():
             # Interlaced source: without this flag the encoder
             # writes the recoded cut-point frames as progressive
@@ -1154,10 +1201,15 @@ class VideoCutter:
         if self.cancel_object is not None and self.cancel_object.cancelled:
             raise InterruptedError("export cancelled")
 
-    def _seek_back(self, target_dts: int) -> bool:
+    def _seek_back(self, target_dts: int, attempt: int = 0) -> bool:
         """Seek to well before target_dts and restart the demux
-        iterator. False when the seek was refused."""
-        t = int(target_dts - 30 / self.in_time_base)
+        iterator. False when the seek was refused. Each retry
+        backs up further (30 s, 60 s, then the start): repeating
+        the identical seek on a byte-estimated PS/TS stream lands
+        on the identical late packet and drops the segment."""
+        backoff_s = 30 * (2 ** attempt) if attempt < 2 else None
+        t = (int(target_dts - backoff_s / self.in_time_base)
+             if backoff_s is not None else 0)
         try:
             self.input_av_container.seek(max(0, t), stream=self.in_stream)
         except Exception:
@@ -1180,7 +1232,7 @@ class VideoCutter:
                     self.demux_saved_packet = None
                     yielded = True
                     yield packet
-                elif seeks < 3 and self._seek_back(target_dts):
+                elif seeks < 3 and self._seek_back(target_dts, seeks):
                     # The demux is already past this segment (a
                     # previous seek landed late, or the target moved
                     # backward): returning here would silently drop
@@ -1202,7 +1254,7 @@ class VideoCutter:
                 if packet.pts is None or in_dts < target_dts:
                     diff = (target_dts - in_dts) * self.in_time_base
                     if in_dts > 0 and diff > 120 and seeks < 3:
-                        if not self._seek_back(target_dts):
+                        if not self._seek_back(target_dts, seeks):
                             # Seek refused: keep scanning
                             # sequentially; the skip check above
                             # still lands on the right packet, just
@@ -1217,7 +1269,7 @@ class VideoCutter:
                 # Check if packet exceeds end_dts
                 if in_dts > end_dts:
                     if not yielded and seeks < 3 \
-                            and self._seek_back(target_dts):
+                            and self._seek_back(target_dts, seeks):
                         # Already past the segment having yielded
                         # nothing: a seek landed late (byte-estimated
                         # on MPEG-PS/TS). Seek back and retry instead
@@ -1233,7 +1285,7 @@ class VideoCutter:
                 yielded = True
                 yield packet
             if not seeked:
-                if not yielded and seeks < 3 and self._seek_back(target_dts):
+                if not yielded and seeks < 3 and self._seek_back(target_dts, seeks):
                     # Demux exhausted having yielded nothing: the
                     # iterator was already past the segment (late
                     # seek). Retry from before the target.

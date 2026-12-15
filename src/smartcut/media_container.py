@@ -190,9 +190,9 @@ class MediaContainer:
                 if packet.pts is None:
                     continue
 
-                if manual_duration_calc and (packet.pts is not None and packet.duration is not None):
+                if manual_duration_calc and packet.pts is not None:
                     stream_idx = packet.stream_index
-                    end_pts = packet.pts + packet.duration
+                    end_pts = packet.pts + (packet.duration or 0)
                     if stream_idx not in max_end_pts_by_stream or end_pts > max_end_pts_by_stream[stream_idx]:
                         max_end_pts_by_stream[stream_idx] = end_pts
                 if packet.stream.type == 'video' and self.video_stream:
@@ -388,6 +388,25 @@ class MediaContainer:
                     if t.av_stream.time_base is not None:
                         t.frame_times = results[result_idx]
                         result_idx += 1
+
+            # Duration must extend past the final frame's start:
+            # with no header duration and missing/zero packet
+            # durations it can otherwise stay 0 or clip the last
+            # frame, which breaks cut planning and playback.
+            if (self.video_stream is not None
+                    and getattr(self, "video_frame_times", None) is not None
+                    and len(self.video_frame_times) > 0):
+                last_rel = (Fraction(self.video_frame_times[-1])
+                            - self.start_time)
+                if self.duration <= last_rel:
+                    if len(self.video_frame_times) > 1:
+                        last_dur = (Fraction(self.video_frame_times[-1])
+                                    - Fraction(self.video_frame_times[-2]))
+                    else:
+                        last_dur = Fraction(1, 25)
+                    if last_dur <= 0:
+                        last_dur = Fraction(1, 25)
+                    self.duration = last_rel + last_dur
 
     def close(self) -> None:
         if self.av_container is not None:

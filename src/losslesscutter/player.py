@@ -66,6 +66,7 @@ class PreviewPlayer:
         self._di_next: tuple[int, int] | None = None  # (index, field) of the next output
         self._di_pending: dict[tuple[int, int], QImage] = {}
         self._di_flushed: bool = False
+        self._di_last_pts: int | None = None
         self.current_index: int = 0
 
     def open(self, path: str, mc: MediaContainer) -> None:
@@ -94,6 +95,7 @@ class PreviewPlayer:
         self._di_next = None
         self._di_pending = {}
         self._di_flushed = False
+        self._di_last_pts = None
 
     def close(self) -> None:
         if self._container is not None:
@@ -438,12 +440,31 @@ class PreviewPlayer:
             self._di_next = (index, 0)
             self._di_pending = {}
             self._di_flushed = False
+            self._di_last_pts = None
         last = self.frame_count - 1
         while key not in self._di_pending:
             if self._di_fed <= last:
                 raw = self._fetch_frame(self._di_fed)
                 if raw is None:
+                    # Corrupt/undecodable tail: flush the graph so
+                    # the frames already fed (bwdif holds lookahead)
+                    # still come out instead of staying stuck.
+                    if not self._di_flushed:
+                        self._di_in.push(None)
+                        self._di_flushed = True
+                        self._drain_di()
                     break
+                if (raw.pts is not None
+                        and self._di_last_pts is not None
+                        and raw.pts <= self._di_last_pts):
+                    # Mid-GOP start: the fallback returns the same
+                    # first decodable frame for several indices.
+                    # Feed a clone with a stepped pts so bwdif does
+                    # not see duplicate timestamps.
+                    raw = raw.clone()
+                    raw.pts = self._di_last_pts + 1
+                if raw.pts is not None:
+                    self._di_last_pts = int(raw.pts)
                 self._di_in.push(raw)
                 self._di_fed += 1
             elif not self._di_flushed:

@@ -77,12 +77,16 @@ class MainWindow(QMainWindow):
         self.mc = None
         self._player = None
         self._current_image = None   # last frame shown, unscaled
+        self._closing = False        # set in closeEvent; queued
+                                     # worker signals then no-op
         self.current_frame = 0
         self.mark_in: int | None = None
         self.mark_out: int | None = None
         self.selections: list[tuple[int, int]] = []
         self._playing = False
         self._display_key = None   # (frame, field) last shown in playback
+        self._shown_field = None   # field of the picture on screen,
+                                   # None for the paused field view
         self._thread: QThread | None = None
         self._worker: ExportWorker | None = None
         # Selections/mode as they were when the running export
@@ -458,6 +462,8 @@ class MainWindow(QMainWindow):
         self.progress.setValue(0)
 
     def _on_load_failed(self, message: str) -> None:
+        if self._closing:
+            return
         self._load_thread = None
         self._load_worker = None
         self._clear_wait_cursor()
@@ -467,6 +473,12 @@ class MainWindow(QMainWindow):
         self.status_label.setText("Ready")
 
     def _on_loaded(self, info, mc) -> None:
+        if self._closing:
+            try:
+                mc.close()
+            except Exception:
+                pass
+            return
         # Transport stayed enabled during the background scan, so
         # the previous file may be playing right now; stop it
         # before swapping mc/player or its audio clock would
@@ -508,6 +520,11 @@ class MainWindow(QMainWindow):
         self._set_controls_enabled(True)
         self.mute_btn.setEnabled(info.has_audio)
         self.volume_slider.setEnabled(info.has_audio)
+        # Drop the outgoing file's frame: if frame 0 of the new
+        # file fails to decode, the preview must not keep showing
+        # (and rescaling) the previous file's picture.
+        self._current_image = None
+        self.preview.clear()
         self.show_frame(0)
         self.status_label.setText(
             "Loaded. Mark a start and end, add selections, then Save. "
@@ -545,6 +562,7 @@ class MainWindow(QMainWindow):
         else:
             image = self.player.get_frame_display(index)
         self.current_frame = index
+        self._shown_field = field
         if image is not None:
             self._current_image = image
             self._fit_preview_pixmap()
@@ -637,8 +655,10 @@ class MainWindow(QMainWindow):
         s = self.goto_edit.text().strip()
         # One optional sign, then digits. lstrip("+-") accepted
         # "--5", which then crashed int(s) unhandled.
-        bare_number = s.isdigit() or (
-            len(s) > 1 and s[0] in "+-" and s[1:].isdigit())
+        # isascii too: "²".isdigit() is True but int() rejects it.
+        bare_number = (s.isascii() and s.isdigit()) or (
+            len(s) > 1 and s[0] in "+-"
+            and s[1:].isascii() and s[1:].isdigit())
         if self.player.is_interlaced and bare_number and int(s) >= 0:
             # On an interlaced file a bare number is a picture
             # (field) number, matching players that deinterlace,
@@ -736,7 +756,7 @@ class MainWindow(QMainWindow):
         threading.Thread(target=checker.run, daemon=True).start()
 
     def _on_update_checked(self, result) -> None:
-        if not result:
+        if self._closing or not result:
             return
         from .update_check import is_newer
         version, url = result
@@ -853,6 +873,7 @@ class MainWindow(QMainWindow):
                 self._play_tick()
 
     def _stop_play(self) -> None:
+        was_playing = self._playing
         self._playing = False
         self._audio_mode = False
         # Invalidate the stopped run's id: any of its signals still
@@ -862,9 +883,13 @@ class MainWindow(QMainWindow):
         self._audio_stop_cmd.emit()
         self._play_timer.stop()
         self.play_btn.setText("Play")
-        if self.info is not None and self.player.is_interlaced:
+        if ((was_playing or self._shown_field is not None)
+                and self.info is not None
+                and self.player.is_interlaced):
             # Playback showed double-rate deinterlaced pictures; the
-            # paused view is the frame's first field only.
+            # paused view is the frame's first field only. Only
+            # when playback was running: stepping/scrubbing while
+            # paused re-decoded the previous frame for nothing.
             self._display_key = None
             self.show_frame(self.current_frame)
 
@@ -952,6 +977,9 @@ class MainWindow(QMainWindow):
             self._audio_thread.wait(2000)
 
     def closeEvent(self, event) -> None:
+        # Queued worker signals (cancelled export/load) must not
+        # raise modal dialogs on the closing window.
+        self._closing = True
         self._stop_play()
         # A QThread destroyed while still running can abort the process,
         # so background work is cancelled and waited out before the
@@ -1262,6 +1290,8 @@ class MainWindow(QMainWindow):
             self.status_label.setText("Cancelling...")
 
     def _export_done(self, stats: dict, out_path: str) -> None:
+        if self._closing:
+            return
         # Clear the export state: leaving it set made every later
         # Open claim an export was still running.
         self._thread = None
@@ -1304,6 +1334,8 @@ class MainWindow(QMainWindow):
         self.progress.setValue(100)
 
     def _export_failed(self, message: str) -> None:
+        if self._closing:
+            return
         self._thread = None
         self._worker = None
         self._export_snapshot = None

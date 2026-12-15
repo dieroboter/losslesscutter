@@ -96,7 +96,13 @@ def output_container_error(mc: MediaContainer, out_path: str) -> str | None:
     output streams - surfacing that here lets the GUI refuse up front
     with a usable message. Returns the raw error text, or None when
     the container accepts every stream."""
-    suffix = Path(out_path).suffix or ".mkv"
+    suffix = Path(out_path).suffix
+    if not suffix:
+        # FFmpeg cannot infer an output format from an
+        # extensionless path; refuse here instead of letting the
+        # export die inside av.open.
+        return ("Output file must have a format extension "
+                "(for example .mp4 or .mkv).")
     fd, tmp = tempfile.mkstemp(prefix="lc-probe-", suffix=suffix)
     os.close(fd)
     try:
