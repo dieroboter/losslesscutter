@@ -362,6 +362,11 @@ class MediaContainer:
 
             # Collect PTS arrays for audio tracks
             for t in self.audio_tracks:
+                # searchsorted slicing assumes sorted PTS; demux
+                # order usually is, but a container with slightly
+                # out-of-order audio timestamps would mis-slice.
+                t.packets.sort(
+                    key=lambda p: (p.pts is None, p.pts or 0))
                 frame_pts_array = np.array(list(map(lambda p: p.pts, t.packets)))
                 t.frame_times_pts = frame_pts_array
 

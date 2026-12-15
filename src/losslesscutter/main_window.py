@@ -407,7 +407,10 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.No)
             # The modal dialog runs a nested event loop; the
             # window may have started closing underneath it.
-            if answer != QMessageBox.StandardButton.Yes or self._closing:
+            if (answer != QMessageBox.StandardButton.Yes
+                    or self._closing
+                    or self._load_thread is not None
+                    or self._thread is not None):
                 return
         self._stop_play()
         self._loading_name = os.path.basename(path)
@@ -893,7 +896,16 @@ class MainWindow(QMainWindow):
             self._playing = True
             self._display_key = None
             self.play_btn.setText("Pause")
-            if self.info.has_audio and self._setup_audio():
+            expected_info = self.info
+            audio_ready = self.info.has_audio and self._setup_audio()
+            # _setup_audio pumps events on first Play; a load
+            # finishing in that window stops playback and swaps
+            # the file. Do not start audio for the new file with
+            # playback already stopped.
+            if (self._closing or not self._playing
+                    or self.info is not expected_info):
+                return
+            if audio_ready:
                 # Audio-clocked: the player's position signals drive
                 # show_frame via _on_audio_position. If it reports a
                 # failure, _on_audio_failed falls back to the timer.
