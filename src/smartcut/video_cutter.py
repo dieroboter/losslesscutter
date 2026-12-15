@@ -461,6 +461,27 @@ def _is_mpegts_hevc_tag(codec_tag: str) -> bool:
     return codec_tag in ('HEVC', '\x24\x00\x00\x00')
 
 
+def setup_remux_bitstream_filter(media_container, in_stream, out_stream):
+    """Bitstream filter for remuxed packets, plus Annex B extradata
+    repair. Shared by VideoCutter and the GUI pre-flight check so
+    the dry run sees the same extradata the muxer will."""
+    filt = av.bitstream.BitStreamFilterContext('null', in_stream, out_stream)
+    if in_stream.codec_context.name == 'h264' and not is_annexb(in_stream.codec_context.extradata):
+        filt = av.bitstream.BitStreamFilterContext('h264_mp4toannexb', in_stream, out_stream)
+    elif in_stream.codec_context.name == 'hevc' and not is_annexb(in_stream.codec_context.extradata):
+        filt = av.bitstream.BitStreamFilterContext('hevc_mp4toannexb', in_stream, out_stream)
+    elif in_stream.codec_context.name in {'mpeg4', 'msmpeg4v3', 'msmpeg4v2', 'msmpeg4v1'}:
+        filt = av.bitstream.BitStreamFilterContext('dump_extra', in_stream, out_stream)
+    # The remux filter derives the output extradata from the
+    # input's. When the input avcC is truncated (header only, no
+    # SPS/PPS), the filter leaves the output extradata empty and
+    # the muxer then rejects the output header, so repair it
+    # here, after the filter setup, in the Annex B form the
+    # filter leaves behind on a healthy file.
+    _repair_h264_extradata(out_stream, media_container, annexb=True)
+    return filt
+
+
 class VideoCutter:
     def __init__(
         self,
@@ -516,22 +537,8 @@ class VideoCutter:
             self.enc_last_pts = -1
         else:
             # Smartcut mode - set up bitstream filter for remuxing
-            self.remux_bitstream_filter = av.bitstream.BitStreamFilterContext('null', self.in_stream, self.out_stream)
-            if self.in_stream.codec_context.name == 'h264' and not is_annexb(self.in_stream.codec_context.extradata):
-                self.remux_bitstream_filter = av.bitstream.BitStreamFilterContext('h264_mp4toannexb', self.in_stream, self.out_stream)
-            elif self.in_stream.codec_context.name == 'hevc' and not is_annexb(self.in_stream.codec_context.extradata):
-                self.remux_bitstream_filter = av.bitstream.BitStreamFilterContext('hevc_mp4toannexb', self.in_stream, self.out_stream)
-            # MPEG-4 Visual family: optional filters for robustness (ASF/AVI tend to need this)
-            elif self.in_stream.codec_context.name in {'mpeg4', 'msmpeg4v3', 'msmpeg4v2', 'msmpeg4v1'}:
-                self.remux_bitstream_filter = av.bitstream.BitStreamFilterContext('dump_extra', self.in_stream, self.out_stream)
-            # The remux filter derives the output extradata from the
-            # input's. When the input avcC is truncated (header only,
-            # no SPS/PPS), the filter leaves the output extradata
-            # empty and the muxer then rejects the output header, so
-            # repair it here, after the filter setup, in the Annex B
-            # form the filter leaves behind on a healthy file.
-            _repair_h264_extradata(self.out_stream, media_container,
-                                   annexb=True)
+            self.remux_bitstream_filter = setup_remux_bitstream_filter(
+                media_container, self.in_stream, self.out_stream)
 
         # Normalize codec tags for container compatibility (must be done after bitstream filter setup)
         _normalize_output_codec_tag(self.out_stream, output_av_container, self.in_stream)
@@ -761,8 +768,9 @@ class VideoCutter:
             if self.typical_frame_duration is not None:
                 packet.duration = self.typical_frame_duration
             elif self.media_container.video_stream is not None:
-                rate = self.media_container.video_stream.average_rate \
-                    or self.media_container.video_stream.guessed_rate
+                rate = _validated_rate(
+                    self.media_container,
+                    self.media_container.video_stream)
                 if rate:
                     packet.duration = max(1, int(round((Fraction(1, 1) / rate) / packet.time_base)))
 
@@ -920,7 +928,11 @@ class VideoCutter:
             or (self.codec_name == 'mpeg4'
                 and self.out_time_base.denominator > 65535))
         if self._enc_frame_rate_tb:
-            enc_codec.time_base = Fraction(1, rate) if rate else Fraction(1, 25)
+            # rate can be a measured frames/duration fraction
+            # whose reciprocal denominator exceeds MPEG-4's
+            # 16-bit vop_time_increment_resolution limit.
+            tb = Fraction(1, rate) if rate else Fraction(1, 25)
+            enc_codec.time_base = tb.limit_denominator(65535)
         else:
             enc_codec.time_base = self.out_time_base
 

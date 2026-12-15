@@ -235,6 +235,7 @@ class PreviewPlayer:
         need_seek = (self._decoder is None or index < self._next_index
                      or index - self._next_index > 300)
         found = None
+        shown_idx = index
         for attempt in range(4):
             started_at_zero = False
             if need_seek:
@@ -307,7 +308,11 @@ class PreviewPlayer:
                 self._next_index = shown_idx + 1
             except StopIteration:
                 return None
-        self._raw_index = index
+        # Cache under the frame actually shown: the fallback may
+        # have returned an earlier/later decodable frame, and
+        # caching it under the requested index would serve it as
+        # that frame on later requests.
+        self._raw_index = shown_idx
         self._raw_frame = found
         if self._interlaced is None:
             self._interlaced = bool(found.interlaced_frame)

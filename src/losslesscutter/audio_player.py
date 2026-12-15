@@ -149,6 +149,11 @@ class PcmDecoder:
                     data = data[n * frame_bytes:]
                     drop -= n
                 if data:
+                    # Audio already emitted: a later timestamped
+                    # frame must not insert the silence pad
+                    # mid-stream (PTS-less leading frames yield
+                    # before armed is set above).
+                    armed = True
                     yield data
         for out in self._resampler.resample(None):
             data = out.to_ndarray().tobytes()

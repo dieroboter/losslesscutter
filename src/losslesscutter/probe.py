@@ -125,7 +125,7 @@ def output_container_error(mc: MediaContainer, out_path: str) -> str | None:
         )
         from smartcut.video_cutter import (
             VideoSettings, _normalize_output_codec_tag,
-            create_video_output_stream,
+            create_video_output_stream, setup_remux_bitstream_filter,
         )
         with av.open(tmp, "w") as out:
             if mc.video_stream is not None:
@@ -133,6 +133,12 @@ def output_container_error(mc: MediaContainer, out_path: str) -> str | None:
                     mc, out, VideoSettings(
                         VideoExportMode.SMARTCUT,
                         VideoExportQuality.LOSSLESS))
+                # Same bitstream-filter/extradata transform the
+                # engine applies; without it start_encoding sees
+                # avcC extradata and falsely refuses Annex B
+                # containers (.mpg) that export fine.
+                setup_remux_bitstream_filter(
+                    mc, mc.video_stream, setup.out_stream)
                 _normalize_output_codec_tag(
                     setup.out_stream, out, mc.video_stream)
             for i in range(len(mc.audio_tracks)):
