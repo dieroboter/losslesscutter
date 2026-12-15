@@ -154,6 +154,8 @@ def timestamp_seconds(text: str) -> float | None:
     parts = s.split(":")
     if len(parts) > 3:
         return None
+    if any(part.strip().startswith("-") for part in parts):
+        return None  # "1:-20" is not 40 seconds
     try:
         if len(parts) == 1:
             seconds = float(parts[0])

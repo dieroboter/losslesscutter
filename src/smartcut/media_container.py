@@ -127,7 +127,8 @@ class MediaContainer:
                 if audio_stream.time_base is None:
                     continue
                 audio_stream.codec_context.thread_type = "FRAME"
-                track = AudioTrack(self, audio_stream, path, i)
+                track = AudioTrack(self, audio_stream, path,
+                                   len(self.audio_tracks))
                 self.audio_tracks.append(track)
                 stream_index_to_audio_track[audio_stream.index] = track
 

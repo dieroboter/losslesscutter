@@ -758,8 +758,10 @@ class VideoCutter:
             # When DTS is None, use PTS as fallback (common for keyframes without B-frame reordering)
             # Ensure we don't use the sentinel value to avoid extremely negative DTS
             pts_value = packet.pts if packet.pts is not None else 0
-            if self.last_dts < 0:
-                # First packet with None DTS, use PTS
+            if not getattr(self, '_dts_started', False):
+                # First packet with None DTS, use PTS. (last_dts
+                # < 0 cannot mean "nothing emitted": B-frame
+                # streams legitimately start at negative DTS.)
                 packet.dts = pts_value
             else:
                 # Subsequent packets, ensure monotonic increase
@@ -771,6 +773,7 @@ class VideoCutter:
         if packet.pts is not None and packet.pts < packet.dts:
             packet.pts = packet.dts
         self.last_dts = packet.dts
+        self._dts_started = True
 
         # Track the typical duration from valid packets; the fill-in
         # for missing durations happens at the top of this method.
@@ -1175,7 +1178,18 @@ class VideoCutter:
         # already collected it; fetching again would seek back
         # and append it a second time.
         if leading_end_dts < s.gop_end_dts:
-            remux_packets.extend(self.fetch_packet(leading_end_dts, s.gop_end_dts))
+            # leading_end_dts is already in collected_packets;
+            # fetch strictly after it, and not at all when the
+            # demux is already past the GOP (fetch_packet would
+            # seek back and re-yield the CRA packet).
+            saved = self.demux_saved_packet
+            saved_dts = None
+            if saved is not None:
+                saved_dts = (saved.dts if saved.dts is not None
+                             else saved.pts)
+            if saved_dts is None or saved_dts <= s.gop_end_dts:
+                remux_packets.extend(self.fetch_packet(
+                    leading_end_dts + 1, s.gop_end_dts))
 
         for packet in remux_packets:
             pts = packet.pts if packet.pts else 0
@@ -1269,6 +1283,7 @@ class VideoCutter:
                     packet = self.demux_saved_packet
                     self.demux_saved_packet = None
                     yielded = True
+                    self._fetch_last_yielded_dts = saved_dts
                     yield packet
                 elif seeks < 3 and self._seek_back(target_dts, seeks):
                     # The demux is already past this segment (a
@@ -1323,6 +1338,7 @@ class VideoCutter:
 
                 # Packet is in our target range, yield it
                 yielded = True
+                self._fetch_last_yielded_dts = in_dts
                 yield packet
             if not seeked:
                 if not yielded and seeks < 3 and self._seek_back(target_dts, seeks):
@@ -1358,6 +1374,16 @@ class VideoCutter:
                 and self._gop_drained_end_dts is not None):
             if (self._gop_drained_end_dts >= gop_end_dts
                     and collect_packets is None):
+                # Frames may still sit in the decoder's delay
+                # (early-return path); flush them into the buffer
+                # before draining.
+                try:
+                    for frame in self.decoder.decode(None):
+                        heapq.heappush(
+                            self.frame_buffer,
+                            FrameHeapItem(frame.pts, frame))
+                except Exception:
+                    pass
                 while self.frame_buffer:
                     next_frame = self.frame_buffer[0]
                     frame = next_frame.frame
@@ -1440,8 +1466,17 @@ class VideoCutter:
                         heapq.heappop(self.frame_buffer)  # Remove from heap
                         yield frame
                     else:
-                        # Safe frame is beyond end_time - we're done since all frames from now would be beyond end time
-                       return
+                        # Safe frame is beyond end_time - we're done since all frames from now would be beyond end time.
+                        # If the whole GOP was already demuxed, mark
+                        # it drained so a later same-GOP segment
+                        # drains the buffer instead of seeking back
+                        # and re-decoding duplicates into it.
+                        if (getattr(self, '_fetch_last_yielded_dts', None)
+                                is not None
+                                and self._fetch_last_yielded_dts
+                                >= gop_end_dts):
+                            self._gop_drained_end_dts = gop_end_dts
+                        return
                 else:
                     break
 

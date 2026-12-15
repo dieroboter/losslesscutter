@@ -452,7 +452,7 @@ class PreviewPlayer:
                     if not self._di_flushed:
                         self._di_in.push(None)
                         self._di_flushed = True
-                        self._drain_di()
+                        self._drain_di(keep_key=key)
                     break
                 # Mid-GOP start: the fallback returns the same
                 # first decodable frame for several indices.
@@ -477,10 +477,10 @@ class PreviewPlayer:
                 self._di_flushed = True
             else:
                 break
-            self._drain_di()
+            self._drain_di(keep_key=key)
         return self._di_pending.get(key)
 
-    def _drain_di(self) -> None:
+    def _drain_di(self, keep_key=None) -> None:
         while True:
             try:
                 out = self._di_sink.pull()
@@ -489,8 +489,14 @@ class PreviewPlayer:
             self._di_pending[self._di_next] = self._to_image(out)
             idx, fld = self._di_next
             self._di_next = (idx, 1) if fld == 0 else (idx + 1, 0)
-            while len(self._di_pending) > 8:
-                self._di_pending.pop(next(iter(self._di_pending)))
+            # Evict oldest, but never the key the caller is
+            # waiting for: a bwdif burst could otherwise pop it
+            # before get_frame_2x reads it.
+            for old_key in list(self._di_pending):
+                if len(self._di_pending) <= 8:
+                    break
+                if old_key != keep_key:
+                    self._di_pending.pop(old_key)
 
     def frame_time(self, index: int) -> Fraction:
         assert self._mc is not None

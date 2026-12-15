@@ -99,6 +99,7 @@ def main():
             cutter.out_time_base = Fraction(1, 90000)
             setup.out_stream.time_base = Fraction(1, 1000)
             cutter.last_dts = 90000
+            cutter._dts_started = True
             packet = SimpleNamespace(dts=90000, pts=90000,
                                      duration=3750, stream=None,
                                      time_base=None)
