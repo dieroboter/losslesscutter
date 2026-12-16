@@ -560,8 +560,13 @@ class MainWindow(QMainWindow):
     def dropEvent(self, event) -> None:
         for url in event.mimeData().urls():
             if url.isLocalFile():
-                self.load_file(url.toLocalFile())
+                path = url.toLocalFile()
+                # Accept first and defer: load_file may open a
+                # modal confirmation, and running its nested loop
+                # inside dropEvent stalls the drag source
+                # (Explorer) until the user answers.
                 event.acceptProposedAction()
+                QTimer.singleShot(0, lambda p=path: self.load_file(p))
                 return
         event.ignore()
 
@@ -1118,14 +1123,19 @@ class MainWindow(QMainWindow):
         elif idx != self.current_frame:
             self.show_frame(idx)
         nxt = idx + 1
-        if nxt >= self.info.frame_count:
-            self._play_timer.start(50)  # ride out the last frame's duration
-            return
         if self.player.is_interlaced and self._display_key is not None \
                 and self._display_key[1] == 0:
             # The next display change is the second field, halfway
-            # through this frame's interval.
-            next_t = (self._frame_times[idx] + self._frame_times[nxt]) / 2.0
+            # through this frame's interval. On the last frame the
+            # interval ends at the duration; skipping this check
+            # there never showed the final field.
+            end_t = (self._frame_times[nxt]
+                     if nxt < self.info.frame_count
+                     else float(self.info.duration))
+            next_t = (self._frame_times[idx] + end_t) / 2.0
+        elif nxt >= self.info.frame_count:
+            self._play_timer.start(50)  # ride out the last frame's duration
+            return
         else:
             next_t = self._frame_times[nxt]
         delay_ms = max(1, int((next_t - target) * 1000))

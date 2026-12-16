@@ -136,7 +136,7 @@ if (-not (Test-Path (Join-Path $dist "LosslessCutter.exe"))) {
         if (Test-Path $p) { Remove-Item $p -Recurse -Force }
     }
     $tokens = @(
-        "3d", "axcontainer", "axbase", "axserver", "bluetooth",
+        "qt63d", "qt3d", "quick3d", "axcontainer", "axbase", "axserver", "bluetooth",
         "canvaspainter", "charts", "connectivity", "datavisualization",
         "graphs", "httpserver", "location", "networkauth", "nfc",
         "positioning", "remoteobjects", "scxml", "sensors", "serialbus",

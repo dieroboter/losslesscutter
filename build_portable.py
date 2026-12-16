@@ -45,7 +45,7 @@ def main() -> int:
     # libraries the multimedia backend loads (avcodec-*.dll etc., which
     # match no prune token), and all shared files.
     prune_tokens = (
-        "3d", "axcontainer", "axbase", "axserver", "bluetooth",
+        "qt63d", "qt3d", "quick3d", "axcontainer", "axbase", "axserver", "bluetooth",
         "canvaspainter", "charts", "connectivity", "datavisualization",
         "graphs", "httpserver", "location", "networkauth", "nfc",
         "positioning", "remoteobjects", "scxml", "sensors", "serialbus",

@@ -89,6 +89,8 @@ def frame_to_time(source: MediaContainer, frame_str: str, end_frame: bool = Fals
         # Internal calculations in `smart_cut` function currently *exclude* the final frame if it lands
         # exactly on the specified end time, so we manually offset "end" frames by 1
         frame_num += 1
+        if frame_num >= len(source.video_frame_times):
+            return source.duration
     return source.video_frame_times[frame_num] - source.start_time
 
 def parse_frame_segments(source: MediaContainer, frame_str: str) -> list[tuple[Fraction, Fraction]]:

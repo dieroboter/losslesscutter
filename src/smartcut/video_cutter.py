@@ -1299,6 +1299,34 @@ class VideoCutter:
                 and frame.format.name == self.enc_codec.pix_fmt):
             return frame
 
+        if (frame.width == self.enc_codec.width
+                and frame.height == self.enc_codec.height
+                and _DEPRECATED_YUVJ.get(frame.format.name)
+                == self.enc_codec.pix_fmt):
+            # Same samples, deprecated full-range name: relabel by
+            # copying planes. reformat() would run libswscale,
+            # which converts full-range [0..255] samples down to
+            # limited [16..235] while the encoder tags them JPEG
+            # range, washing out recoded frames against the
+            # copied GOPs around them.
+            import numpy as np
+            out = VideoFrame(frame.width, frame.height,
+                             self.enc_codec.pix_fmt)
+            for src_p, dst_p in zip(frame.planes, out.planes):
+                src_arr = np.frombuffer(
+                    src_p, dtype=np.uint8).reshape(
+                        src_p.height, src_p.line_size)
+                dst_arr = np.frombuffer(
+                    dst_p, dtype=np.uint8).reshape(
+                        dst_p.height, dst_p.line_size)
+                w = min(src_p.width, dst_p.width)
+                dst_arr[:, :w] = src_arr[:, :w]
+            out.pts = frame.pts
+            out.time_base = frame.time_base
+            out.pict_type = frame.pict_type
+            out.color_range = 2  # AVCOL_RANGE_JPEG
+            return out
+
         # reformat() preserves pts/time_base
         return frame.reformat(
             width=self.enc_codec.width,
