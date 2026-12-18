@@ -71,10 +71,17 @@ class PreviewPlayer:
 
     def open(self, path: str, mc: MediaContainer) -> None:
         self.close()
+        container = av.open(path)
+        try:
+            stream = next(
+                s for s in container.streams if s.type == "video")
+        except Exception:
+            container.close()
+            raise
         self._mc = mc
         self._path = path
-        self._container = av.open(path)
-        self._stream = next(s for s in self._container.streams if s.type == "video")
+        self._container = container
+        self._stream = stream
         pts_array = mc.video_frame_times_pts
         self._pts_to_index = {int(p): i for i, p in enumerate(pts_array)}
         self.current_index = 0

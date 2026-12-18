@@ -503,18 +503,25 @@ class MainWindow(QMainWindow):
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         path = info.path
-        # Open the preview before committing state: if the file
-        # vanished between scan and here, the previous file's
-        # state stays intact instead of half-swapped.
+        # Open a fresh preview before committing state: if the
+        # file vanished between scan and here, the previous
+        # file's state and preview stay intact instead of
+        # half-swapped (PreviewPlayer.open closes itself first).
+        from .player import PreviewPlayer
+        new_player = PreviewPlayer()
         try:
-            self.player.open(path, mc)
+            new_player.open(path, mc)
         except Exception as exc:
+            new_player.close()
             try:
                 mc.close()
             except Exception:
                 pass
             self._on_load_failed(str(exc))
             return
+        if self._player is not None:
+            self._player.close()
+        self._player = new_player
         if self.mc is not None and self.mc is not mc:
             try:
                 self.mc.close()

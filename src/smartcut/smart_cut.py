@@ -229,9 +229,11 @@ def smart_cut(media_container: MediaContainer, positive_segments: list[tuple[Fra
     for output_path_segment in output_files:
         if cancel_object is not None and cancel_object.cancelled:
             break
+        opened = False
         completed = False
         try:
             with av.open(output_path_segment[0], 'w') as output_av_container:
+                opened = True
                 output_av_container.metadata['ENCODED_BY'] = f'LosslessCutter (smartcut {__version__})'
 
                 include_video = True
@@ -302,9 +304,6 @@ def smart_cut(media_container: MediaContainer, positive_segments: list[tuple[Fra
                         # check the cancel object); fall through to the
                         # partial-file cleanup below.
                         pass
-                    completed = not (
-                        cancel_object is not None
-                        and cancel_object.cancelled)
                     if progress is not None:
                         progress.emit(previously_done_segments)
                 finally:
@@ -319,11 +318,21 @@ def smart_cut(media_container: MediaContainer, positive_segments: list[tuple[Fra
                         close = getattr(g, "close", None)
                         if close is not None:
                             close()
+            # Only after the with block exits cleanly is the
+            # trailer flushed; a failure there still leaves a
+            # corrupt partial file.
+            completed = not (
+                cancel_object is not None and cancel_object.cancelled)
         finally:
-            if not completed and os.path.exists(output_path_segment[0]):
+            if (opened and not completed
+                    and os.path.isfile(output_path_segment[0])):
                 # Cancelled or failed mid-export: the partial file
-                # is corrupt, remove it.
-                os.remove(output_path_segment[0])
+                # is corrupt, remove it. Never remove a path this
+                # call did not open.
+                try:
+                    os.remove(output_path_segment[0])
+                except OSError:
+                    pass
 
 
 # Re-export commonly used types for convenience
