@@ -5,7 +5,7 @@
 ; make_release.ps1 passes /DMyAppVersion=<version from __init__.py>;
 ; this fallback only applies when compiling the script by hand.
 #ifndef MyAppVersion
-#define MyAppVersion "1.4.4"
+#define MyAppVersion "1.4.5"
 #endif
 #define MyAppPublisher "dieroboter"
 #define MyAppURL "https://github.com/dieroboter/losslesscutter"
