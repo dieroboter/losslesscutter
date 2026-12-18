@@ -116,6 +116,9 @@ class PcmDecoder:
         self._container.seek(
             max(0, int(target_abs / float(tb))), stream=stream,
             backward=True, any_frame=False)
+        codec_context = getattr(stream, "codec_context", None)
+        if codec_context is not None:
+            codec_context.flush_buffers()
         # The seek invalidates anything the resampler had buffered.
         self._resampler = self._new_resampler()
         frame_bytes = self.channels * _BYTES_PER_SAMPLE

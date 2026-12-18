@@ -360,6 +360,10 @@ class MediaContainer:
                 frame_pts_sorted = np.sort(np.array(frame_pts))
                 self.video_frame_times_pts = frame_pts_sorted
 
+            for packets in self.subtitle_tracks:
+                packets.sort(
+                    key=lambda p: (p.pts is None, p.pts or 0))
+
             # Collect PTS arrays for audio tracks
             for t in self.audio_tracks:
                 # searchsorted slicing assumes sorted PTS; demux

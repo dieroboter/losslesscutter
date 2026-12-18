@@ -85,6 +85,13 @@ def frame_to_time(source: MediaContainer, frame_str: str, end_frame: bool = Fals
     if frame_num == -1:
         # Special case: frame "-1" means "the final frame of the video"
         return source.duration
+    if frame_num < -1:
+        raise ValueError(
+            f"Frame index must be >= 0 or -1 (got {frame_num}).")
+    if not end_frame and frame_num >= len(source.video_frame_times):
+        raise ValueError(
+            f"Frame index {frame_num} out of range "
+            f"(0..{len(source.video_frame_times) - 1}).")
     if end_frame:
         # Internal calculations in `smart_cut` function currently *exclude* the final frame if it lands
         # exactly on the specified end time, so we manually offset "end" frames by 1

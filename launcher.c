@@ -7,7 +7,7 @@
 #include <wchar.h>
 #include <stdlib.h>
 
-static void append_quoted(wchar_t *dst, size_t cap, const wchar_t *arg) {
+static BOOL append_quoted(wchar_t *dst, size_t cap, const wchar_t *arg) {
     /* Standard Windows command-line quoting: backslashes are literal
        except before a quote, where they must be doubled, and a quote
        itself is escaped with a backslash. Without the doubling, an
@@ -38,6 +38,12 @@ static void append_quoted(wchar_t *dst, size_t cap, const wchar_t *arg) {
     }
     if (len + 1 < cap) { dst[len++] = L'"'; dst[len] = 0; }
     if (len + 1 < cap) { dst[len++] = L' '; dst[len] = 0; }
+    /* FALSE when anything was truncated: launching with a
+       silently corrupted argument is worse than an error. The
+       exact-fit case (len + 1 == cap after the trailing space)
+       still counts as fit only if the closing quote landed;
+       require room to spare. */
+    return len + 1 < cap;
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR lpCmd, int nShow) {
@@ -63,14 +69,20 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR lpCmd, int nShow) {
 
     static wchar_t cmd[32768];
     cmd[0] = 0;
-    append_quoted(cmd, 32768, pythonw);
-    wcscat_s(cmd, 32768, L"-m losslesscutter ");
+    BOOL fits = append_quoted(cmd, 32768, pythonw);
+    if (wcscat_s(cmd, 32768, L"-m losslesscutter ") != 0) fits = FALSE;
 
     int argc = 0;
     PWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
-        for (int i = 1; i < argc; i++) append_quoted(cmd, 32768, argv[i]);
+        for (int i = 1; i < argc; i++)
+            if (!append_quoted(cmd, 32768, argv[i])) fits = FALSE;
         LocalFree(argv);
+    }
+    if (!fits) {
+        MessageBoxW(NULL, L"The command line is too long to launch LosslessCutter with these arguments.",
+                    L"LosslessCutter", MB_OK | MB_ICONERROR);
+        return 1;
     }
 
     STARTUPINFOW si; PROCESS_INFORMATION pi;

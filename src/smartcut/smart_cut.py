@@ -229,93 +229,101 @@ def smart_cut(media_container: MediaContainer, positive_segments: list[tuple[Fra
     for output_path_segment in output_files:
         if cancel_object is not None and cancel_object.cancelled:
             break
-        with av.open(output_path_segment[0], 'w') as output_av_container:
-            output_av_container.metadata['ENCODED_BY'] = f'LosslessCutter (smartcut {__version__})'
+        completed = False
+        try:
+            with av.open(output_path_segment[0], 'w') as output_av_container:
+                output_av_container.metadata['ENCODED_BY'] = f'LosslessCutter (smartcut {__version__})'
 
-            include_video = True
-            if output_av_container.format.name in ['ogg', 'mp3', 'm4a', 'ipod', 'flac', 'wav']: #ipod is the real name for m4a, I guess
-                include_video = False
+                include_video = True
+                if output_av_container.format.name in ['ogg', 'mp3', 'm4a', 'ipod', 'flac', 'wav']: #ipod is the real name for m4a, I guess
+                    include_video = False
 
-                        # Preserve container attachments (e.g., MKV attachments) when supported by the output format
-            container_name = (output_av_container.format.name or "").lower()
-            supports_attachments = any(x in container_name for x in ("matroska", "webm"))
+                # Preserve container attachments (e.g., MKV attachments) when supported by the output format
+                container_name = (output_av_container.format.name or "").lower()
+                supports_attachments = any(x in container_name for x in ("matroska", "webm"))
 
-            if supports_attachments:
-                # Copy attachment streams from the primary input container
-                for in_stream in media_container.av_container.streams:
-                    if getattr(in_stream, "type", None) != "attachment":
-                        continue
+                if supports_attachments:
+                    # Copy attachment streams from the primary input container
+                    for in_stream in media_container.av_container.streams:
+                        if getattr(in_stream, "type", None) != "attachment":
+                            continue
 
-                    output_av_container.add_stream_from_template(in_stream)
+                        output_av_container.add_stream_from_template(in_stream)
 
-            generators = []
-            if media_container.video_stream is not None and include_video:
-                video_stream_setup = create_video_output_stream(media_container, output_av_container, video_settings)
-                generators.append(VideoCutter(media_container, video_stream_setup, output_av_container, video_settings, log_level, cancel_object=cancel_object))
+                generators = []
+                try:
+                    if media_container.video_stream is not None and include_video:
+                        video_stream_setup = create_video_output_stream(media_container, output_av_container, video_settings)
+                        generators.append(VideoCutter(media_container, video_stream_setup, output_av_container, video_settings, log_level, cancel_object=cancel_object))
 
-            if external_generator_factories:
-                for factory in external_generator_factories:
-                    generators.append(factory(output_av_container))
+                    if external_generator_factories:
+                        for factory in external_generator_factories:
+                            generators.append(factory(output_av_container))
 
-            if audio_export_info is not None:
-                for track_i, track_export_settings in enumerate(audio_export_info.output_tracks):
-                    if track_export_settings is not None and track_export_settings.codec == 'passthru':
-                        audio_out_stream = create_audio_output_stream(media_container, output_av_container, track_i)
-                        generators.append(PassthruAudioCutter(media_container, audio_out_stream, track_i))
+                    if audio_export_info is not None:
+                        for track_i, track_export_settings in enumerate(audio_export_info.output_tracks):
+                            if track_export_settings is not None and track_export_settings.codec == 'passthru':
+                                audio_out_stream = create_audio_output_stream(media_container, output_av_container, track_i)
+                                generators.append(PassthruAudioCutter(media_container, audio_out_stream, track_i))
 
-            for sub_track_i in range(len(media_container.subtitle_tracks)):
-                subtitle_out_stream = create_subtitle_output_stream(media_container, output_av_container, sub_track_i)
-                generators.append(SubtitleCutter(media_container, subtitle_out_stream, sub_track_i))
+                    for sub_track_i in range(len(media_container.subtitle_tracks)):
+                        subtitle_out_stream = create_subtitle_output_stream(media_container, output_av_container, sub_track_i)
+                        generators.append(SubtitleCutter(media_container, subtitle_out_stream, sub_track_i))
 
-            output_av_container.start_encoding()
-            if progress is not None:
-                progress.emit(len(cut_segments))
-            try:
-                for s in cut_segments[previously_done_segments:]:
-                    if cancel_object is not None and cancel_object.cancelled:
-                        break
-                    if s.start_time >= output_path_segment[1][1]: # Go to the next output file
-                        break
+                    output_av_container.start_encoding()
+                    if progress is not None:
+                        progress.emit(len(cut_segments))
+                    try:
+                        for s in cut_segments[previously_done_segments:]:
+                            if cancel_object is not None and cancel_object.cancelled:
+                                break
+                            if s.start_time >= output_path_segment[1][1]: # Go to the next output file
+                                break
 
+                            if progress is not None:
+                                progress.emit(previously_done_segments)
+                            previously_done_segments += 1
+                            assert s.start_time < s.end_time, f"Invalid segment: start_time {s.start_time} >= end_time {s.end_time}"
+                            for g in generators:
+                                for packet in g.segment(s):
+                                    if packet.dts is not None and packet.dts < -900_000:
+                                        packet.dts = None
+                                    if packet.dts is not None and packet.dts > 1_000_000_000_000:
+                                        print(f"BAD DTS: seg {s.start_time:.3f}-{s.end_time:.3f} gop={s.gop_index} recode={s.require_recode} pts={packet.pts} dts={packet.dts}")
+                                    output_av_container.mux(packet)
+                        if not (cancel_object is not None and cancel_object.cancelled):
+                            for g in generators:
+                                for packet in g.finish():
+                                    if packet.dts is not None and packet.dts > 1_000_000_000_000:
+                                        print(f"BAD DTS in finish: pts={packet.pts} dts={packet.dts}", flush=True)
+                                    output_av_container.mux(packet)
+                    except InterruptedError:
+                        # Cancelled mid-segment (the fetch/recode loops
+                        # check the cancel object); fall through to the
+                        # partial-file cleanup below.
+                        pass
+                    completed = not (
+                        cancel_object is not None
+                        and cancel_object.cancelled)
                     if progress is not None:
                         progress.emit(previously_done_segments)
-                    previously_done_segments += 1
-                    assert s.start_time < s.end_time, f"Invalid segment: start_time {s.start_time} >= end_time {s.end_time}"
+                finally:
+                    # VideoCutter holds a private input container
+                    # that finish() normally closes; on setup
+                    # failure, cancel, or exception finish() is
+                    # skipped and the open handle would lock the
+                    # source file on Windows until GC. Close every
+                    # generator created so far, however far setup
+                    # got.
                     for g in generators:
-                        for packet in g.segment(s):
-                            if packet.dts is not None and packet.dts < -900_000:
-                                packet.dts = None
-                            if packet.dts is not None and packet.dts > 1_000_000_000_000:
-                                print(f"BAD DTS: seg {s.start_time:.3f}-{s.end_time:.3f} gop={s.gop_index} recode={s.require_recode} pts={packet.pts} dts={packet.dts}")
-                            output_av_container.mux(packet)
-                if not (cancel_object is not None and cancel_object.cancelled):
-                    for g in generators:
-                        for packet in g.finish():
-                            if packet.dts is not None and packet.dts > 1_000_000_000_000:
-                                print(f"BAD DTS in finish: pts={packet.pts} dts={packet.dts}", flush=True)
-                            output_av_container.mux(packet)
-            except InterruptedError:
-                # Cancelled mid-segment (the fetch/recode loops
-                # check the cancel object); fall through to the
-                # partial-file cleanup below.
-                pass
-            finally:
-                # VideoCutter holds a private input container that
-                # finish() normally closes; on cancel/exception
-                # finish() is skipped and the open handle would
-                # lock the source file on Windows until GC.
-                for g in generators:
-                    close = getattr(g, "close", None)
-                    if close is not None:
-                        close()
-            if progress is not None:
-                progress.emit(previously_done_segments)
-
-        if cancel_object is not None and cancel_object.cancelled:
-            last_file_path = output_path_segment[0]
-
-            if os.path.exists(last_file_path):
-                os.remove(last_file_path)
+                        close = getattr(g, "close", None)
+                        if close is not None:
+                            close()
+        finally:
+            if not completed and os.path.exists(output_path_segment[0]):
+                # Cancelled or failed mid-export: the partial file
+                # is corrupt, remove it.
+                os.remove(output_path_segment[0])
 
 
 # Re-export commonly used types for convenience

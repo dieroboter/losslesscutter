@@ -503,17 +503,26 @@ class MainWindow(QMainWindow):
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         path = info.path
-        if self.mc is not None:
+        # Open the preview before committing state: if the file
+        # vanished between scan and here, the previous file's
+        # state stays intact instead of half-swapped.
+        try:
+            self.player.open(path, mc)
+        except Exception as exc:
+            try:
+                mc.close()
+            except Exception:
+                pass
+            self._on_load_failed(str(exc))
+            return
+        if self.mc is not None and self.mc is not mc:
             try:
                 self.mc.close()
             except Exception:
                 pass
-        if self._player is not None:
-            self._player.close()
         self.info, self.mc = info, mc
         self._frame_times = [
             float(frame_time(mc, i)) for i in range(info.frame_count)]
-        self.player.open(path, mc)
         self.current_frame = 0
         self.mark_in = None
         self.mark_out = None
