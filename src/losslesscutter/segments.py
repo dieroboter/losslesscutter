@@ -195,5 +195,8 @@ def parse_goto(text: str, fps: Fraction, frame_count: int) -> int | None:
     seconds = timestamp_seconds(s)
     if seconds is None:
         return None
-    frame = int(round(seconds * float(fps)))
+    product = seconds * float(fps)
+    if not math.isfinite(product):
+        return frame_count - 1
+    frame = int(round(product))
     return max(0, min(frame, frame_count - 1))

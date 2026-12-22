@@ -20,6 +20,8 @@ def main():
     assert timestamp_seconds("9" * 400 + ":0") is None
     assert timestamp_seconds("9" * 400 + ":0:0") is None
     assert timestamp_seconds("1:30") == 90.0
+    from losslesscutter.segments import parse_goto
+    assert parse_goto("1.0e308", Fraction(24), 144) == 143
     print("timestamp overflow OK")
 
     from smartcut.__main__ import _merge_intervals
