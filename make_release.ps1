@@ -87,8 +87,13 @@ if (-not (Test-Path (Join-Path $dist "LosslessCutter.exe"))) {
     if (-not (Test-Path $skel)) {
         $skelUrl = "https://github.com/dieroboter/losslesscutter/releases/download/$skelTag/LosslessCutter-$skelVer-portable.zip"
         Write-Host "Downloading the $skelTag portable skeleton (one time)..."
-        & curl.exe -L -f -o $skel $skelUrl
-        if ($LASTEXITCODE -ne 0) { Fail "skeleton download failed: $skelUrl" }
+        $skelTmp = "$skel.tmp"
+        & curl.exe -L -f -o $skelTmp $skelUrl
+        if ($LASTEXITCODE -ne 0) {
+            if (Test-Path $skelTmp) { Remove-Item $skelTmp -Force }
+            Fail "skeleton download failed: $skelUrl"
+        }
+        Move-Item $skelTmp $skel -Force
     }
 
     $distParent = Join-Path $root "dist"

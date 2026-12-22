@@ -163,7 +163,7 @@ def timestamp_seconds(text: str) -> float | None:
             seconds = int(parts[0]) * 60 + float(parts[1])
         else:
             seconds = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
     if not math.isfinite(seconds) or seconds < 0:
         return None

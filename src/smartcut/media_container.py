@@ -357,7 +357,7 @@ class MediaContainer:
                     self.gop_end_times_dts.append(fallback_dts)
                 assert len(self.gop_start_times_dts) == len(self.gop_end_times_dts), \
                     f"GOP DTS array length mismatch: start={len(self.gop_start_times_dts)}, end={len(self.gop_end_times_dts)}"
-                frame_pts_sorted = np.sort(np.array(frame_pts))
+                frame_pts_sorted = np.sort(np.array(frame_pts, dtype=np.int64))
                 self.video_frame_times_pts = frame_pts_sorted
 
             for packets in self.subtitle_tracks:
@@ -390,7 +390,9 @@ class MediaContainer:
                 result_idx = 0
                 if self.video_stream is not None and self.video_stream.time_base is not None:
                     self.video_frame_times = results[result_idx]
-                    self.gop_start_times_pts_s = list(self.video_frame_times[self.video_keyframe_indices])
+                    self.gop_start_times_pts_s = [
+                        self.video_frame_times[i]
+                        for i in self.video_keyframe_indices]
                     # A GOP whose presentation span starts before its
                     # keyframe's own pts has leading pictures: frames
                     # presented before the keyframe but decoded after it,

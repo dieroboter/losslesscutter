@@ -263,19 +263,28 @@ time formats:
         source.close()
 
 
+def _merge_intervals(ranges):
+    # Sort and merge: the export planner scans segments with a
+    # single forward pointer and assumes sorted, non-overlapping
+    # ranges. Inverted ranges are rejected up front.
+    merged: list[tuple[Fraction, Fraction]] = []
+    for start, end in sorted(ranges):
+        if end <= start:
+            raise ValueError(f"Invalid segment range: {start} >= {end}")
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
 def _run(args, source) -> None:
     if args.keep:
-        segments = parse_frame_segments(source, args.keep) if args.frames else parse_time_segments_with_duration(args.keep, source.duration)
+        raw = parse_frame_segments(source, args.keep) if args.frames else parse_time_segments_with_duration(args.keep, source.duration)
+        segments = _merge_intervals(raw)
     elif args.cut:
         cut_segments = parse_frame_segments(source, args.cut) if args.frames else parse_time_segments_with_duration(args.cut, source.duration)
-        # Sort and merge before inverting: unsorted or overlapping
-        # ranges otherwise produce incorrect keep intervals.
-        merged: list[tuple[Fraction, Fraction]] = []
-        for c_start, c_end in sorted(cut_segments):
-            if merged and c_start <= merged[-1][1]:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], c_end))
-            else:
-                merged.append((c_start, c_end))
+        merged = _merge_intervals(cut_segments)
         segments = []
         pos = Fraction(0)
         for c_start, c_end in merged:
